@@ -1,46 +1,57 @@
 # AGENTS.md — 给代码 Agent 的工作指南
 
-本仓库是 `magpie-cherry-plus`：一个无运行时依赖的 ESM Magpie 供应商插件，通过本机 Cherry Studio 网关提供 `cherry-plus` 模型。开始改动前先读完本文件与 [README.md](README.md)。
+本仓库是 `magpie-cherry-plus` 0.2.x：**Cherry Plus 独立直连 Magpie 插件**。首选登录是插件自己发起的浏览器授权（新 Ed25519 设备密钥 + PKCE + 回环回调），会话完全独立于 Cherry Studio；运行时只依赖 Magpie，不依赖 Cherry Studio 进程或 `:23333` 网关。客户端资源只在浏览器登录握手中用于在内存里临时解析官方客户端 HMAC 签名；已有 `cherry-account.json` 仅作签名不可用时的兼容导入。
 
-## 快速命令
+开始前读 [README.md](README.md) 与 [docs/protocol.md](docs/protocol.md)。
+
+## 命令
 
 ```powershell
 npm test
 npm run check
 ```
 
-- 单元测试用 Node 内置 `node --test`，不需要 `npm install`。
-- 实际 Magpie 安装：`magpie plugin add <仓库绝对路径>`；登录：`magpie plugin login cherry-plus`。
-- 修改真实 Magpie 配置或联网调用付费模型属于验证动作，只做最小范围调用，不把其他供应商的密钥或账号写进输出。
+- Node 22+ 原生测试，无 npm 安装步骤；Magpie 用自带 Bun 运行。
+- 本地安装 `magpie plugin add <仓库绝对路径>`，登录 `magpie plugin login cherry-plus`。
+- 修改代码后桌面 Magpie 或 CLI 宿主可能是旧进程；插件页关开或重新登录。真实推理只做最小次数。
 
-## 布局与不变量
+## 布局与硬性不变量
 
-- `index.mjs`：唯一从入口导出的值是 `CherryPlusPlugin`。Magpie 会把入口导出的每个函数当插件，所以辅助函数留在 `src/core.mjs`，测试入口只读 `CherryPlusPlugin._internal`。
-- `src/core.mjs`：纯函数优先。`normalizeEndpoint` 只允许回环主机与 `/v1`；`gatewayFetch` 必须继续移除 `Authorization`、`Proxy-Authorization`、`x-api-key`、`Cookie` 与 `x-magpie-*`，并拒绝把请求发往其他 origin 或路径。
-- `auth.methods[0]` 是无需输入的本地探测与自动回调，不是 Cherry Cloud OAuth。保存的 `type:"api"` 记录中 key 只是公开占位标记 `cherry-studio-local-gateway`；不要把它换成真实令牌。
-- `loader` 只返回本地网关的 `baseURL`、占位 `apiKey` 与受限 `fetch`。不做代理转发到公网，不缓存或输出请求/回应正文。
-- `provider.models` 必须为每个动态模型同时保留 Magpie 模型键与线协议 id：host 会覆盖返回对象的顶层 `id`，所以 `api.id` 必须是原始 `cherryai-subscription:...`（包含 `(free)` 的真实 API 名），`api.url` 指向所选回环端点。只写短 id 会让 Cherry Studio 返回 400 `Invalid model format`。
-- `KNOWN_MODELS` 只放可公开的模型元数据；改模型名、上下文、输出上限或推理档位时同步 `test/core.test.mjs` 与 README 表格。未知新模型走保守默认并可由实时目录发现。
+- `index.mjs`：只导出 `CherryPlusPlugin`（测试仅经 `._internal`）。Magpie 会把每个导出函数当插件。
+- `src/cloud.mjs`：
+  - origins 仅允许 `https://cloud.cherryai.com.cn` / `https://cloud.cherryai.com`；拒绝其他 origin、重定向、URL 凭据。
+  - `computeMachineCode` = HMAC-SHA256(key=`cherry-studio:cloud-machine-code:v1`, data=`process.platform + "\0" + 去连字符机器UUID`)，base64url。读取 Windows `System32\reg.exe` 的 MachineGuid；原始标识只作 HMAC 输入，不存不输出，只保存派生的 43 字符 machineCode。
+  - `createDeviceSignatureHeaders` 固定 8 行无尾换行：`cherry-device-signature-v2`、大写法、pathname+search、秒时间戳、新 UUID、实际 body 字节 sha256 hex、Idempotency-Key 或空、machineCode。Ed25519 签 UTF-8 规范串，base64url。
+  - `refreshProductSession`：POST `/api/v1/product-sessions/refresh`，无 Bearer，有设备签名；轮换 access/refresh。网络错误/5xx/`409 REQUEST_REPLAYED` 重新签名重试；错误无 token/响应体。实测 access 600s，`refreshLead=120000`。
+  - `cloudRequest`：持续剥离入站 Authorization、Proxy-Authorization、x-api-key、Cookie、Origin、Referer、x-magpie-*、cherry-*、Idempotency-Key，再重建 Bearer/幂等键/签名。哈希与签名必须针对实际发送的同一份字节。推理 `timeoutMs:0`，流式不得设 30s 总超时。
+  - 导入凭证校验公私钥匹配与到期；`mirrorCredential` 仅用于导入模式回写原 `cherry-account.json`（原子替换）。浏览器独立会话不设 `credentialPath`、不读写官方凭证。显式凭证路径写错不可回退其他账号文件。
+- `src/browser-login.mjs`：
+  - **不得把从官方客户端提取的客户端 HMAC secret 硬编码、提交、写日志或存入 auth**。运行时 `resolveClientSigner` 先读 `CHERRY_STUDIO_CLIENT_SECRET`（仅支持 64hex）；否则只读官方安装的 `resources/app.asar`，Windows 便携版用系统 `tar.exe -xf ... resources/app.asar` 在 cwd 临时目录展开后提取，finally 删除临时目录。临时文件不留在仓库。
+  - `createClientHmacHeaders` 仅用于 `POST /api/v1/desktop/authorizations` 与 `/exchange`：6 行大写方法/path/query/`cherry-studio`/秒时间戳/精确 body 的 HMAC-SHA256 hex；头 X-Client-ID、X-Timestamp、X-Signature。不得用于设备推理/续期。
+  - 浏览器授权必须生成自己的新 Ed25519 设备密钥；随机 state、verifier、challenge=SHA256(ascii verifier) base64url；只监听 127.0.0.1 随机端口 `/cloud-auth/callback`；验证 state+authorization_id+handoff_code；授权 URL 仅官方 HTTPS 域；PKCE verifier 不放 URL。获取回调后 POST `/api/v1/desktop/authorizations/{id}/exchange`。超时/取消关闭监听。回调 HTML 不加载外部资源、不输出敏感信息。
+  - 提取签名耗时实测约 12s；签名值只在一次 authorize 闭包内存里使用，不持久化。
+- `src/core.mjs`：
+  - `createCherryPlusPlugin(deps)` 可注入 `fetchImpl/getMachineCode/resolveClientSigner/startBrowserAuthorization/now/env/home/credentialPath` 供测试。
+  - 单一 oauth method 的 `authorize` 优先浏览器流程：返回 `{url,instructions,method:"auto",callback}`，callback 等 `started.complete()` 后返回 `{type:"success",refresh,access,expires,sessionId,sessionExpiresAt,apiOrigin,deviceId,devicePrivateKey,devicePublicKey,machineCode,vendorAccountId,accountId,displayName}`（多余字段由 Magpie 保存）。Magpie 剥离 type 保存为 oauth。
+  - 仅 `resolveClientSigner` 抛 `CLIENT_SIGNER_UNAVAILABLE` 时回退导入已有 `cherry-account.json`；导入先 refresh 换新令牌、先镜像再回传。不要在浏览器流程失败时无条件导入。
+  - 账号标签：`alias = options.accountLabel || env.CHERRY_PLUS_ACCOUNT_NAME || friendlyNameFromAccount(snapshot)`，别名只在导入/登录时读取。实际桌面 Cloud 默认 display_name 是脱敏手机号；仓库测试禁止写真实昵称/号码。
+  - `auth.refresh(auth)` 返回 `{access,refresh,expires,sessionId,sessionExpiresAt}`；仅 auth.credentialPath 存在时镜像文件；失败不得丢已轮换令牌。`auth.usage` 用 `fetchAccountSnapshot` + `usageFromAccount`。
+  - `loader` 仅接受已保存 `type:"oauth"` 有 access/devicePrivateKey 的记录。`baseURL=<origin>/v1`，apiKey 可传当前 access，但自定义 fetch 会剥离再重签。只允许 POST `/v1/chat/completions`、`/v1/messages`，每次新 Idempotency-Key，传 AbortSignal，`timeoutMs:0`。
+  - `provider.models` 认证请求 `/api/v1/account` 与 `/v1/models?limit=1000&catalog=full`，过滤账号可用模型。真实 `endpoint_type` 用连字符 `openai-chat-completions`/`anthropic-messages`，兼容下划线；映射 `@ai-sdk/anthropic` 或 `@ai-sdk/openai-compatible`。模型必须保留原始 `api.id`（`deepseek-v4.1-flash(free)` 括号）、`api.npm`、`api.url`；顶层 id 会被 host 覆盖为键。
+  - 可用：活跃 entitlement 的 `model_ids`，或 `standalone:true`，或 AMD 且 `activation_required!==true`。实际目录 8 项含 3 个锁定 AMD，只暴露 5 个。能力：caps `reasoning`/`function-call`/`image-recognition`。目录无推理档位，`KNOWN_MODELS` 只补充已公开档位。
+  - `usageFromAccount`：真实快照 `entitlements[]` 有 `status,is_free,plan_name,expires_at,model_ids`；共享额度在**顶层** `account.quota_pools[].windows[]`（`limit_units,used_units,duration_seconds,period_end,next_recovery_at,currency`）。保留嵌套兼容但主路径必须读顶层。按真实比值显示，不编造用量。
 
 ## 隐私与安全红线
 
-1. **不读入公开交付的敏感材料**：不要打开或复制 HAR、截图、真实 `cherry-account.json`、浏览器存储、Magpie `plugin-auth.json`、SQLite 数据库、日志或 `.env` 到仓库。需要验证真实链路时只用本机网关与本插件的占位登录；绝不把任何凭据打印到终端、提交、issue 或文档。
-2. **不提交厂商内置共享密钥**：`docs/protocol.md` 记录的客户端 HMAC 密钥是官方二进制构建期值，不写入仓库、测试、配置或 release 资产。`docs/protocol.md` 的线协议规格可以维护。
-3. **不提取、缓存或共享旋转 refresh token**：不要新增直连 Cloud 的默认路径、Cookie 抓取、浏览器令牌窃取或并发刷新逻辑。本插件复用官方客户端的本机网关。
-4. **不越过服务端权益**：不伪造权益/用量、不绕过配额或限流、不引入多账号轮换规避计费。处理上游 429/QUOTA_EXHAUSTED 只把真实错误交回，不自动重放计费请求。
-5. **脱敏提交**：Git 作者使用 GitHub noreply；不写个人邮箱、手机号、真实账号 UUID、绝对用户目录、设备机器码或 access/refresh token。提交前检查 `git diff --cached` 与 `git status --ignored`。
-6. **日志最小化**：不新增记录 prompt、消息体、工具输出、完整请求头或凭据的日志。错误只用稳定状态/错误码与可操作提示。
+1. 不提交/打印：真实 `cherry-account.json`、Magpie `plugin-auth.json`、token、私钥、machineCode、原始机器 UUID、账号/会话/设备 UUID、手机号/邮箱/昵称、HAR、截图、Cookie、日志/DB、绝对用户目录。测试只用临时生成密钥、合成 UUID、`Tester`。
+2. **厂商客户端签名值不进仓库**：只在浏览器握手运行时从本机官方资源只读提取到内存；测试只用合成 64hex 假值。不要打印真实提取结果，不缓存外部文件。
+3. 不绕权益/计费、不伪造响应/用量/机器码。查询/推理使用对应自己的设备会话；导入会话与官方共享令牌，浏览器新会话独立。
+4. 改协议或认证后先 `npm run check`；真实测试只用少量短请求。验证自动 refresh 时可临时调近 Magpie 的 expires 后 `magpie quota cherry-plus`，检查指纹改变与有效期恢复；不要留下含真实令牌的备份在工作区。
+5. 桌面 Magpie 可能缓存旧宿主；必要时关闭/重开插件或重新 CLI login。真实独立登录若 CLI 长时间等待浏览器，用后台任务与 `--no-open` 查 URL/状态，别重复发起多个待授权请求。
+6. 推送仅在用户明确要求时；local git 用 noreply 作者，不改全局配置，不建无关仓库/tag。推送前跑隐私扫描并核对 staged。
 
-## 变更与验收清单
+## 验收清单
 
-- 端点校验或 header 清洗变化：必须有拒绝远程地址/跨路径与原样不漏凭据的单测。
-- 模型映射变化：核对实时 `GET /v1/models` id、原始 `api.id` 与 Magpie `plugin --json` 的实际 `apiId`；无真实网关时至少用测试替身覆盖。不要假设 `(free)` 能被规范化进线协议名。
-- 真实链路验收只用 `http://127.0.0.1:23333` 上的本机网关与 Magpie 回环网关；最小非流式请求验证内容与 usage，另做一次小流式验证 SSE/`[DONE]` 即可，避免批量测试消耗额度。
-- 改 `index.mjs` 后桌面 Magpie 可能仍持有旧插件宿主，需在插件页关闭再启用或重新登录；CLI 每次会启动新宿主。
-- 发布或推送仅在用户明确要求时执行；不主动改全局 git 配置、不建无关仓库或 tag。若用户要求推送，先 `npm run check`，再做敏感字符串/文件审查，用 GitHub noreply 身份推送到 `main`，并核对远端内容。
-
-## 文档分工
-
-- `README.md`：用户安装、模型、端口、故障排查与隐私承诺。
-- `docs/protocol.md`：逆向证据、线协议规格与桥接取舍；不要加入任何实际密钥或个人令牌。
-- `SECURITY.md`：报告与凭据处理约定。
+- `npm run check`：21+ 测试，含独立 HMAC 向量、真实 Ed25519 verify、原始 body 哈希、refresh 重试/拒绝无泄漏、凭证、目录/额度映射、合成源的签名解析、客户端 HMAC、回环 PKCE 成功与错误 state、插件浏览器回调、兼容导入。
+- 实机：官方客户端未运行且 23333 无监听；`magpie plugin login cherry-plus` 应自行打开浏览器并保存 `hasCredentialPath=false` 的独立 oauth；`magpie plugin --json` 检查 accountId、apiId（free 括号）、usage true；通过 Magpie 网关做非流式/流式；`magpie quota cherry-plus` 显示真实账号/套餐/额度；强制到期触发续期验证。
+- 实机测试后清理 `.private` 备份；Git 只含脱敏源码、测试、README/AGENTS/SECURITY/docs/workflow/LICENSE。

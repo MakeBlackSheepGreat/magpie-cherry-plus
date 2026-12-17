@@ -1,6 +1,8 @@
 # Local evidence and secrets never belong in the public repository
 *.har
 *.har.gz
+*.asar
+*.exe
 .env
 .env.*
 !.env.example

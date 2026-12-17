@@ -1,7 +1,7 @@
 {
   "name": "magpie-cherry-plus",
-  "version": "0.1.0",
-  "description": "Magpie provider plugin: use Cherry Studio's Cherry Plus models through its loopback API gateway",
+  "version": "0.2.0",
+  "description": "Magpie provider plugin: standalone Cherry Plus client with device-signed Cloud requests and real quota display",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -40,13 +40,13 @@
   },
   "scripts": {
     "test": "node --test",
-    "check": "node --check index.mjs && node --check src/core.mjs && node --test"
+    "check": "node --check index.mjs && node --check src/cloud.mjs && node --check src/browser-login.mjs && node --check src/core.mjs && node --test"
   },
   "magpie": {
     "name": "Cherry Plus",
     "summary": {
-      "en": "Use your Cherry Plus models in Magpie through Cherry Studio's local gateway.",
-      "zh": "通过 Cherry Studio 本机网关，在 Magpie 中使用你的 Cherry Plus 模型。"
+      "en": "Standalone Cherry Plus provider for Magpie: one-time login import, device-signed cloud requests, live models and quota.",
+      "zh": "Magpie 的 Cherry Plus 独立直连供应商：一次性导入登录，设备签名直连，支持实时模型目录与额度显示。"
     },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiNmZjhhYTgiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNlMzNkNmEiLz48L2xpbmVhckdyYWRpZW50PjxsaW5lYXJHcmFkaWVudCBpZD0iYiIgeDE9IjAiIHkxPSIwIiB4Mj0iMSIgeTI9IjEiPjxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iI2M5MzE2MSIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iIzk2MWI0OCIvPjwvbGluZWFyR3JhZGllbnQ+PC9kZWZzPjxyZWN0IHdpZHRoPSIxMjgiIGhlaWdodD0iMTI4IiByeD0iMjgiIGZpbGw9IiNmZmYxZjUiLz48cGF0aCBkPSJNNjggNDRjNi0xNyAyMC0yNCAzNS0yMS0yIDE1LTE0IDI3LTMxIDI2eiIgZmlsbD0iIzM1YTY2ZiIvPjxwYXRoIGQ9Ik03MCA0OWM4LTEzIDE2LTE5IDI2LTIxIiBmaWxsPSJub25lIiBzdHJva2U9IiMyMDdjNTIiIHN0cm9rZS13aWR0aD0iMyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PGNpcmNsZSBjeD0iNDUiIGN5PSI3MyIgcj0iMjQiIGZpbGw9InVybCgjZykiLz48Y2lyY2xlIGN4PSI4MiIgY3k9Ijc4IiByPSIyMiIgZmlsbD0idXJsKCNiKSIvPjxwYXRoIGQ9Ik01OSA1MmM1LTggMTItMTEgMjAtMTIiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzcyMjAzZiIgc3Ryb2tlLXdpZHRoPSI0IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48ZWxsaXBzZSBjeD0iMzciIGN5PSI2NSIgcng9IjYiIHJ5PSIzIiBmaWxsPSIjZmZmIiBvcGFjaXR5PSIuNTUiIHRyYW5zZm9ybT0icm90YXRlKC0yNSAzNyA2NSkiLz48L3N2Zz4=",
     "maxConcurrency": 4

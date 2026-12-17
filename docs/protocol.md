@@ -27,8 +27,8 @@ Cherry Studio 把内置供应商 `cherryai` / `cherryai-subscription` 的 Cherry
 
 模型调用路径最终仍是标准协议：
 
-- `POST /v1/chat/completions`：OpenAI Chat Completions 格式，模型目录里 `endpoint_type` 为 `openai_chat_completions` 的模型走这里。
-- `POST /v1/messages`：Anthropic Messages 格式，对应 `anthropic_messages`。
+- `POST /v1/chat/completions`：OpenAI Chat Completions 格式，模型目录里 `endpoint_type` 为 `openai-chat-completions` 的模型走这里。
+- `POST /v1/messages`：Anthropic Messages 格式，对应 `anthropic-messages`。实测 2.2.8 线上目录使用连字符，插件同时兼容下划线旧写法。
 
 主进程 `buildCherryCloudProviderConfig` 把这两种 endpoint 映射到上述路径，并把 SDK 的占位 API key 换成设备签名 + Cloud 会话 Bearer。请求必须留在当前 Cloud API origin，且路径必须匹配。
 
@@ -126,7 +126,7 @@ X-Timestamp: <Unix 秒>
 X-Signature: hex(HMAC-SHA256(clientSecret, 六行规范串))
 ```
 
-六行规范串为：大写方法、URL 路径、查询串（无则为空）、`cherry-studio`、时间戳、精确请求体。这里的 `clientSecret` 是官方桌面构建时注入的共享密钥；本仓库不包含、不提取、不发布它。因此本插件没有实现独立的浏览器授权端点。
+六行规范串为：大写方法、URL 路径、查询串（无则为空）、`cherry-studio`、时间戳、精确请求体。这里的 `clientSecret` 是官方桌面构建时注入的共享密钥；本仓库不包含、不发布它。0.2.0 插件为了自己拉起浏览器授权，在登录时从本机已安装的官方客户端资源只读解析这个签名到内存（或由用户通过本机环境指定），只用于创建授权与兑换两个握手请求，不落盘、不进 auth、不用于设备推理。浏览器流程用官方接口真实创建授权成功（HTTP 201）。
 
 ### 2.4 token_set 与轮换
 
@@ -155,7 +155,7 @@ Content-Type: application/json
 - 服务端在轮换后约 60 秒内对已被消费的旧 refresh token 重放同一结果（新请求 id 也接受）；之后旧 token 失效。
 - 若回应丢失、断连或收到 `409 Cherry-Error-Code: REQUEST_REPLAYED`，应在宽限窗口内重新签名并重试，以取回轮换结果。
 - 两个长期运行的进程不能各自持有同一份旧 refresh token 自行轮换：一个成功就会让另一个手里的旧 token 过期，表现为客户端被登出。
-- 选择共享 `cherry-account.json` 的直连模式时，需要与官方客户端协同持久化轮换结果并处理并发刷新；本插件刻意避开这个故障面，改用下面的本机网关。
+- 插件首选的浏览器登录创建**另一把设备密钥与另一个独立会话**，不与官方客户端共享 refresh token；它在 Magpie 私有存储中单飞续期。只有兼容回退的“导入已有会话”模式才复用同一条会话并把轮换结果原子镜像回原文件，因此导入后应避免两个客户端并发刷新。
 
 ### 2.5 鉴权错误与续期信号
 
@@ -176,7 +176,8 @@ Content-Type: application/json
 
 认证请求（Bearer + 设备签名）：
 
-- `GET /api/v1/account`：账号快照，`entitlements` 列出权益 `status`（`active`/`inactive`/`expired`）、`is_free`、`plan` 与 `model_ids`；`quota_pools` 列出共享额度池的 `model_ids` 与每个窗口的 `limit_units` / `used_units`。
+- `GET /api/v1/account`：账号快照。实测顶层为 `measured_at, account, session, device, entitlements, quota_pools`。`account` 有 `id,status,display_name`（实测桌面接口返回脱敏手机号，不提供网页昵称）；`entitlements[]` 含 `plan_id,plan_name,is_free,status,model_ids,starts_at,expires_at`。**共享额度池在顶层 `quota_pools[]`**，不是嵌套在 entitlement 内。
+- 实测顶层额度对象：`{allocation_id,display_name:"Plus 月度共享额度",measurement_kind:"money",currency:"CNY",model_ids:[...],windows:[{window_type:"subscription_month",duration_seconds,limit_units:160000000,used_units,active_reserved_units,remaining_units,period_start,period_end,next_recovery_at}]}`。真实余额百分比 = `(limit_units-used_units)/limit_units`；不能把嵌套空数组误当作“无额度”。
 - `GET /v1/models?limit=1000&catalog=full`：完整已发布模型目录。旧客户端不带 `catalog=full` 时服务端只给已有权益的旧列表。客户端请求可选带 `anthropic-version: 2023-06-01`。
 - `GET /api/v1/account/plans`：账号套餐权益的展示数据。
 - `GET /api/v1/public/plans`：无需会话的公开套餐说明。
@@ -187,12 +188,17 @@ Content-Type: application/json
 {
   "id": "deepseek-v4.1-flash",
   "display_name": "DeepSeek V4.1 Flash 1017",
-  "endpoint_type": "openai_chat_completions",
+  "endpoint_type": "openai-chat-completions",
   "context_window": 1000000,
   "max_output_tokens": 393216,
   "capabilities": ["function-call", "reasoning", "image-recognition"],
   "available_features": ["agent", "chat", "translate"],
   "provider": null,
+  "gateway_enabled": true,
+  "activation_required": false,
+  "requires_login": true,
+  "requires_plan": false,
+  "is_free": false,
   "standalone": false,
   "is_default": false
 }
@@ -200,58 +206,50 @@ Content-Type: application/json
 
 哪些模型对本账号可用：AMD 独立免费模型看 `provider == "amd"` 与 `activation_required`；`standalone: true` 的模型登录即用或满足 `requires_login: false`；其余需要有活跃 entitlement 的 `model_ids` 包含该模型。套餐的额度池由多个模型共享；某个模型的池已用满只是该模型额度耗尽，其他池不因此获得额度。客户端据此展示和筛选，真正放行与扣额仍由服务端在推理请求时决定。
 
-模型调用通过 `modelFetch`：有会话时走上面的 Bearer + v2 设备签名，并附加 `Idempotency-Key`；未登录时只有一小部分独立/游客模型，请求走另一套客户端 HMAC（不是付费 Plus 的路径）。这也是为什么本插件不把免费游客接口当作 Plus 直连。
+模型调用通过 `modelFetch`：有会话时走上面的 Bearer + v2 设备签名，并附加 `Idempotency-Key`；未登录时只有一小部分独立/游客模型，请求走另一套客户端 HMAC（不是付费 Plus 的路径）。插件使用自己的完整设备会话，不走游客路径。
 
-## 4. 本地 OpenAI 兼容网关（本插件采用的接入点）
+## 4. 0.2.0 插件实现：独立浏览器登录与直连
 
-Cherry Studio 2.2.8 启动后，主进程的 `ApiGatewayService` 在本机 `23333` 端口提供 API。实测其公开说明文档在 `/openapi/json`，`/health` 返回正常；本地回环请求不需要额外 API key。它复用了 Cherry Studio 内已登录的供应商与 Cloud 会话，因此插件可以直接把它当作本机上游。
+### 4.1 用自己的设备走官方浏览器授权
 
-实测 `GET http://127.0.0.1:23333/v1/models` 返回：
+`src/browser-login.mjs` 复现官方登录的三段式：
 
-```json
-{
-  "object": "list",
-  "data": [
-    {"id":"cherryai-subscription:deepseek-v4.1-flash","object":"model","owned_by":"deepseek"},
-    {"id":"cherryai-subscription:deepseek-v4.1-flash-1214","object":"model","owned_by":"deepseek"},
-    {"id":"cherryai-subscription:glm-5.3-flash","object":"model","owned_by":"zhipu"},
-    {"id":"cherryai-subscription:qwen3.8-flash","object":"model","owned_by":"alibaba"},
-    {"id":"cherryai-subscription:deepseek-v4.1-flash(free)","object":"model","owned_by":"deepseek"}
-  ]
-}
-```
+1. `POST {origin}/api/v1/desktop/authorizations`，JSON 含 `state`、`code_challenge`（S256）、`device_public_key`（插件新生成的 Ed25519 raw 32 字节 base64url）、`machine_code`、`platform`、`client_version`、`callback_port`。客户端 HMAC 头见 2.3。实测成功返回 `201`，含 UUID `authorization_id`、`authorization_url`（`https://accounts.cherryai.com.cn/desktop/authorize?...`）和 `expires_at`。
+2. 浏览器打开 `authorization_url` 完成登录/确认，随后重定向到 `http://127.0.0.1:<callback_port>/cloud-auth/callback?authorization_id=...&state=...&handoff_code=...`（错误时为 `error`）。插件只在回环随机端口接收一次，校验 state 与 authorization_id。
+3. `POST {origin}/api/v1/desktop/authorizations/{authorization_id}/exchange`，JSON 是 `{state,handoff_code,code_verifier}`，同样用客户端 HMAC。成功回复 `{token_set, account}`；`account.device.id` 是服务端给这把新设备的 UUID。
 
-相关端点（以该版本 `/openapi/json` 为准）包括：
+Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `type:"oauth"` 保存到自己的 `plugin-auth.json`，不含 `credentialPath`。这是与官方客户端并存的第二把设备密钥/会话。2026-12-17 通过 `magpie plugin login cherry-plus` 实测：Magpie 自动打开默认 Edge，浏览器已有会话自动确认，命令行随后显示登录成功；保存的新 device id 与导入会话不同，`hasCredentialPath=false`。强制到期后 `magpie quota cherry-plus` 触发 `auth.refresh`，成功轮换且有效期恢复到约 600 秒。
 
-- `POST /v1/chat/completions`：OpenAI Chat Completions，支持 `stream: true` 的 SSE。
-- `POST /v1/messages/`、`POST /v1/messages/count_tokens`：Anthropic Messages。
-- `POST /v1/responses/`：OpenAI Responses。
-- `POST /v1beta/models/*`：Gemini。
-- `GET /v1/models/` 或 `/v1/models`：已启用模型的 OpenAI 列表。
+**客户端 HMAC secret 的处理**：需要握手但 secret 是官方发行物。插件仓库不含该值。运行时从本机官方客户端资源在内存中解析签名：
 
-Cherry Studio 会把网关传来的 OpenAI 请求转成供应商实际格式；`cherryai-subscription:*` 的 `model` 是它路由到 Cherry Plus 的完整模型名。若直接把内部短名（如 `deepseek-v4.1-flash`）发给网关，会得到类似 `Invalid model format: "...". Expected "providerId:apiModelId"` 的 400，所以插件在 Magpie 模型上保留两套 id：Magpie 路由用的短键与线协议用的 `api.id`。
+- 安装版：对 `resources/app.asar` 做只读 ASAR header 解析，读取 `package.json.main` 指向的主进程入口，在内存中匹配客户端签名常量。
+- Windows 便携版：在桌面/下载等目录发现 `Cherry-Studio-*-portable.exe`，调用系统 `tar.exe -xf <exe> resources/app.asar`（工作目录指向系统临时目录）只展开这一文件，读取后 `finally` 删除临时目录。实测约 12–13 秒；用 `cwd` 而非 `-C`，因为 Windows bsdtar 的 7z 解析器把 `-C` 当归档成员。
+- 环境覆盖：`CHERRY_STUDIO_APP_ASAR` 指定官方资源；`CHERRY_STUDIO_CLIENT_SECRET` 指定本机已有 64 位 hex。该值只在一次 authorize 闭包的内存生存期使用，不写入 auth、日志或仓库。
+- 若官方签名不可用，回退读取已有 `cherry-account.json` 并复用其设备会话（先 refresh 并把新 refresh 镜像回原文件，再保存 Magpie 记录）。该兼容路径才共享令牌；独立浏览器路径不碰该文件。
 
-### 4.1 模型元数据来源
+### 4.2 模型目录、权益与额度（真实字段）
 
-网关的 `/v1/models` 只给 id、owner、创建时间，不返回上下文长度、输出上限、工具/图片/推理档位。Cherry Studio 会在同步 Cloud 目录后把元数据落到本地 `user_model`（`provider_id = cherryai-subscription`）。只读核对到的 5 个 Cherry Plus 模型公开元数据如下：
+认证 `GET /api/v1/account` 与 `GET /v1/models?limit=1000&catalog=full`。2026-12-17 实测账号目录 8 项：4 个付费 Plus、`standalone:true` 的 `deepseek-v4.1-flash(free)`、3 个 `provider:"amd"` 且 `activation_required:true` 的锁定模型。插件按活跃 entitlement 的 `model_ids` + standalone/AMD 可用性过滤，输出 5 个：
 
-| 裸 id | 显示名 | 上下文 | 最大输出 | 能力 | 推理可选档位 |
-| --- | --- | --- | --- | --- | --- |
-| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017 | 1,000,000 | 393,216 | function-call、reasoning、image-recognition | none、low、high、max |
-| `deepseek-v4.1-flash-1214` | DeepSeek V4.1 Flash 1214 | 1,000,000 | 393,216 | function-call、reasoning、image-recognition | none、low、high、max |
-| `glm-5.3-flash` | GLM 5.3 Flash | 1,000,000 | 128,000 | function-call、reasoning、image-recognition、video-recognition | low、high、max |
-| `qwen3.8-flash` | Qwen 3.8 Flash | 1,000,000 | 128,000 | function-call | 能力表未标 reasoning；插件不暴露推理档位 |
-| `deepseek-v4.1-flash(free)` | DeepSeek V4.1 Flash 1214 Free | 1,000,000 | 384,000 | function-call、reasoning、image-recognition | none、low、high、max |
+| 线协议 id | 显示名 | 上下文 | 最大输出 | capabilities |
+| --- | --- | --- | --- | --- |
+| `deepseek-v4.1-flash` | DeepSeek V4.1 Flash 1017 | 1,000,000 | 393,216 | function-call、reasoning、image-recognition |
+| `deepseek-v4.1-flash-1214` | DeepSeek V4.1 Flash 1214 | 1,000,000 | 393,216 | function-call、reasoning、image-recognition |
+| `glm-5.3-flash` | GLM 5.3 Flash | 1,000,000 | 128,000 | function-call、reasoning、image-recognition、video-recognition |
+| `qwen3.8-flash` | Qwen 3.8 Flash | 1,000,000 | 128,000 | function-call（上线目录未标 reasoning） |
+| `deepseek-v4.1-flash(free)` | DeepSeek V4.1 Flash 1214 Free | 1,000,000 | 384,000 | function-call、reasoning、image-recognition |
 
-插件使用 OpenAI 兼容路径，因此图片输入只标 `text`、`image`，不把上游元数据里的视频识别直接当作 Chat Completions 已适配的视频多模态能力。模型或服务端更新后，以实时 `/v1/models` 与真实调用为准。
+目录不含推理档位。插件为已知 Plus 模型补充档位（DeepSeek 四个含 none、GLM 三个、Qwen 不列），并映射实时 `capabilities`。`endpoint_type` 实测为连字符：`openai-chat-completions` → `@ai-sdk/openai-compatible`，`anthropic-messages` → `@ai-sdk/anthropic`。Magpie host 用模型键覆盖顶层 id，故返回对象必须带原始 `api.id` 与 `api.npm`、`api.url`；`deepseek-v4.1-flash-free` 的线协议 id 必须保留 `(free)`。
 
-### 4.2 实测边界与观察
+真实用量字段与投影已在第 3 节及 README 记录：顶层 `quota_pools[].windows[]` 为 money/CNY 单位，`used_units/limit_units` 得出已用百分比；`resetsAt=next_recovery_at`，`until=entitlement.expires_at`，`plan=plan_name`。2026-12-17 实测剩余 100%，重置 `2027-01-17T15:59:59Z`。
 
-- 直接向 `:23333/v1/chat/completions` 请求免费模型时，网关一度返回上游的 `429 The request rate is too high.`；这不是模型 id 格式错误，也不是插件生成本地限流。
-- 经 Magpie 网关调用付费 Plus 模型 `cherry-plus/deepseek-v4.1-flash` 成功：非流式 `finish_reason: stop`，正文 `PONG`，usage 包含 completion 的 reasoning token 明细；流式收到增量与 `[DONE]`。说明签名/计费由 Cherry Studio 正常完成，插件只做本机适配。
-- 官方 `/v1/models` 是否列出某模型是本地已启用目录；最终可用性、配额扣减、超额拒绝仍由 Cherry Cloud 服务端决定。
-- 本地网关未向插件提供可直接映射为 Magpie `auth.usage` 的套餐剩余窗口，因此本插件当前不在 Magpie 用量卡里显示 Cloud 剩余百分比；以 Cherry Studio 个人信息页为准。
-- 不同 Cherry Studio 版本的网关地址、路径或是否启用该端口可能变化；可通过插件端点配置适配回环端口，异常时先以该版本 `/openapi/json` 与 `/health` 为准。
+### 4.3 实测推理与边界
+
+- 浏览器独立会话建立后，Cherry Studio 进程数量为 0、`:23333` 无监听；经 Magpie 网关调用 `cherry-plus/deepseek-v4.1-flash` 仍 `HTTP 200`、`finish_reason: stop`、正文 `PONG`，usage 含 reasoning token 明细。
+- 流式 `stream:true` 返回 `text/event-stream`，增量 `1 2 3 4 5`，收到 `[DONE]`。
+- `/api/v1/product-sessions/refresh` 真实调用成功，旧 refresh 被新对替换；独立会话仅更新 Magpie 记录，导入会话同步更新原 `cherry-account.json`。
+- 额度扣减、429/QUOTA_EXHAUSTED、会话最终有效期/撤销仍由服务端决定；插件不伪造或绕过。若服务端撤销独立会话，重新浏览器登录即可生成新设备。
+- 0.1.x 使用过的 `:23333` 本机网关不再是运行时依赖；其 `cherryai-subscription:` 前缀也只属于旧网关，直连时不能带到原始模型 id 上。
 
 ## 5. 复核索引
 

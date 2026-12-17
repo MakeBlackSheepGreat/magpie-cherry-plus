@@ -1,122 +1,32 @@
-export const PROVIDER_ID = "cherry-plus";
-export const DEFAULT_ENDPOINT = "http://127.0.0.1:23333/v1";
-export const GATEWAY_ENV = "CHERRY_PLUS_GATEWAY_URL";
-export const LOCAL_API_KEY = "cherry-studio-local-gateway";
+import os from "node:os";
+
+import { CLIENT_VERSION, resolveClientSigner, startBrowserAuthorization } from "./browser-login.mjs";
+import {
+  CATALOG_PATH,
+  CREDENTIAL_ENV,
+  DEFAULT_API_ORIGIN,
+  PROVIDER_ID,
+  CloudError,
+  cloudRequest,
+  createIdempotencyKey,
+  fetchAccountSnapshot,
+  fetchModelCatalog,
+  findCredentialFile,
+  getMachineCode,
+  mirrorCredential,
+  normalizeApiOrigin,
+  readCredential,
+  refreshProductSession,
+} from "./cloud.mjs";
+
+export { PROVIDER_ID };
 
 const RAW_PREFIX = /^cherryai-subscription:+/i;
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
-
-export class GatewayError extends Error {
-  constructor(message, code = "GATEWAY_ERROR", status) {
-    super(message);
-    this.name = "GatewayError";
-    this.code = code;
-    if (status !== undefined) this.status = status;
-  }
-}
 
 /**
- * Only loopback addresses on the fixed /v1 base are accepted. This keeps the
- * dummy local credential and conversation data away from arbitrary origins.
- */
-export function normalizeEndpoint(value) {
-  let url;
-  try {
-    url = new URL(String(value).trim());
-  } catch {
-    throw new GatewayError("网关地址不是有效的 URL", "GATEWAY_CONFIG");
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new GatewayError("网关地址只允许 http 或 https", "GATEWAY_CONFIG");
-  }
-  if (!LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
-    throw new GatewayError("Cherry Studio 网关地址必须是本机回环地址", "GATEWAY_CONFIG");
-  }
-  if (url.username || url.password || url.search || url.hash) {
-    throw new GatewayError("网关地址不能包含凭据、查询串或片段", "GATEWAY_CONFIG");
-  }
-  const path = url.pathname.replace(/\/+$/, "");
-  if (path !== "/v1") {
-    throw new GatewayError("Cherry Studio 网关路径必须以 /v1 为基地址", "GATEWAY_CONFIG");
-  }
-  return `${url.protocol}//${url.host}/v1`;
-}
-
-export function resolveEndpoint({ auth, options, env = process.env } = {}) {
-  const value =
-    options?.endpoint ??
-    env?.[GATEWAY_ENV] ??
-    auth?.metadata?.endpoint ??
-    DEFAULT_ENDPOINT;
-  return normalizeEndpoint(value);
-}
-
-function withTimeout(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  if (!signal) return timeout;
-  return typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
-/**
- * Read the live model list from Cherry Studio's local OpenAI-compatible
- * gateway. Nothing is cached here; Magpie controls when it asks for models.
- */
-export async function listGatewayModels(
-  endpoint,
-  { fetchImpl = fetch, signal, timeoutMs = 5_000 } = {}
-) {
-  const base = normalizeEndpoint(endpoint);
-  let response;
-  try {
-    response = await fetchImpl(`${base}/models`, {
-      method: "GET",
-      headers: { accept: "application/json" },
-      redirect: "error",
-      signal: withTimeout(signal, timeoutMs),
-    });
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    throw new GatewayError("无法连接 Cherry Studio 本地网关", "GATEWAY_UNAVAILABLE");
-  }
-  if (!response.ok) {
-    throw new GatewayError(
-      `Cherry Studio 本地网关返回 HTTP ${response.status}`,
-      "GATEWAY_HTTP",
-      response.status
-    );
-  }
-
-  let payload;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new GatewayError("Cherry Studio 本地网关返回了无效 JSON", "GATEWAY_INVALID");
-  }
-  if (!payload || !Array.isArray(payload.data)) {
-    throw new GatewayError("Cherry Studio 本地网关的模型列表格式不正确", "GATEWAY_INVALID");
-  }
-
-  const seen = new Set();
-  const models = [];
-  for (const item of payload.data) {
-    const id = typeof item === "string" ? item : item?.id;
-    if (typeof id !== "string" || id.trim() === "" || seen.has(id)) continue;
-    seen.add(id);
-    models.push({
-      id,
-      owned_by: typeof item === "object" && typeof item?.owned_by === "string" ? item.owned_by : undefined,
-    });
-  }
-  if (models.length === 0) {
-    throw new GatewayError("Cherry Studio 本地网关没有返回任何模型", "GATEWAY_INVALID");
-  }
-  return models;
-}
-
-/**
- * Model limits and capabilities observed in Cherry Studio 2.2.8 for the
- * China Cherry Plus catalog. The gateway's /v1/models response carries only
- * ids, so this table supplies the metadata Magpie and OpenCode expect.
+ * Public metadata observed for the Cherry Plus catalog. The live catalog
+ * supplies names and limits; this table fills reasoning levels (which the
+ * catalog does not carry) and supplies useful defaults before first sign-in.
  */
 export const KNOWN_MODELS = {
   "deepseek-v4.1-flash": {
@@ -167,11 +77,11 @@ export const KNOWN_MODELS = {
 };
 
 export const FALLBACK_RAW_MODELS = [
-  "cherryai-subscription:deepseek-v4.1-flash",
-  "cherryai-subscription:deepseek-v4.1-flash-1214",
-  "cherryai-subscription:glm-5.3-flash",
-  "cherryai-subscription:qwen3.8-flash",
-  "cherryai-subscription:deepseek-v4.1-flash(free)",
+  "deepseek-v4.1-flash",
+  "deepseek-v4.1-flash-1214",
+  "glm-5.3-flash",
+  "qwen3.8-flash",
+  "deepseek-v4.1-flash(free)",
 ];
 
 export function modelKeyFromRawId(rawId) {
@@ -185,108 +95,523 @@ export function modelKeyFromRawId(rawId) {
   return key || "model";
 }
 
-function modelFromRaw(raw) {
-  const rawId = typeof raw === "string" ? raw : raw?.id;
-  const bareId = rawId.replace(RAW_PREFIX, "");
-  const meta = KNOWN_MODELS[bareId] ?? {
-    name: bareId.replace(/\(free\)$/i, " (Free)"),
-    context: 128_000,
-    output: 16_384,
-    toolCall: true,
-    reasoning: false,
-    image: false,
-    variants: [],
-  };
-  const variants = meta.variants.length
-    ? { variants: Object.fromEntries(meta.variants.map((level) => [level, {}])) }
-    : {};
+function positiveInt(value) {
+  return Number.isInteger(value) && value > 0 ? value : undefined;
+}
 
+function variantsObject(levels) {
+  return levels?.length ? Object.fromEntries(levels.map((level) => [level, {}])) : undefined;
+}
+
+function baseModelShape({ rawId, name, context, output, reasoning, toolCall, image, variants, npm, apiOrigin }) {
   return {
-    // The key is the stable, URL-friendly Magpie model id. `id` is the exact
-    // model name expected by Cherry Studio's gateway on the wire. In config
-    // hooks Magpie reads the top-level `id`; in provider.models hooks it
-    // overrides the top-level id with the key and keeps `api.id` for the wire.
+    // In config hooks Magpie reads top-level `id` as the vendor model id.
+    // provider.models gets its top-level id overwritten by the map key, so
+    // api.id is the authoritative wire id and is always kept exact.
     id: rawId,
-    api: { id: rawId, npm: "@ai-sdk/openai-compatible" },
-    name: meta.name,
-    limit: { context: meta.context, output: meta.output },
-    reasoning: meta.reasoning,
-    tool_call: meta.toolCall,
+    api: { id: rawId, npm, url: `${apiOrigin}/v1` },
+    name,
+    limit: { context, output },
+    reasoning: Boolean(reasoning),
+    tool_call: Boolean(toolCall),
     modalities: {
-      input: meta.image ? ["text", "image"] : ["text"],
+      input: image ? ["text", "image"] : ["text"],
       output: ["text"],
     },
-    ...variants,
+    ...(variants?.length ? { variants: variantsObject(variants) } : {}),
   };
 }
 
-export function buildModels(rawModels) {
+export function buildFallbackModels(apiOrigin = DEFAULT_API_ORIGIN) {
+  return Object.fromEntries(
+    Object.entries(KNOWN_MODELS).map(([rawId, meta]) => [
+      modelKeyFromRawId(rawId),
+      baseModelShape({
+        rawId,
+        name: meta.name,
+        context: meta.context,
+        output: meta.output,
+        reasoning: meta.reasoning,
+        toolCall: meta.toolCall,
+        image: meta.image,
+        variants: meta.variants,
+        npm: "@ai-sdk/openai-compatible",
+        apiOrigin,
+      }),
+    ])
+  );
+}
+
+export function activeEntitlements(account) {
+  const list = Array.isArray(account?.entitlements) ? account.entitlements : [];
+  return list.filter((item) => item && (item.status === "active" || item.state === "active"));
+}
+
+export function entitlementModelIds(account) {
+  const active = activeEntitlements(account);
+  const all = new Set();
+  const free = new Set();
+  const paid = new Set();
+  for (const entitlement of active) {
+    if (!Array.isArray(entitlement.model_ids)) continue;
+    for (const id of entitlement.model_ids) {
+      if (typeof id !== "string") continue;
+      all.add(id);
+      if (entitlement.is_free === true) free.add(id);
+      else if (entitlement.is_free === false) paid.add(id);
+    }
+  }
+  return { all, free, paid };
+}
+
+/**
+ * Convert the authenticated Cloud catalog into the OpenCode/Magpie model
+ * shape. Only models usable by this account are returned; the service
+ * remains the authority on quotas and refusals at request time.
+ */
+export function buildModelsFromCatalog(catalog, account, { apiOrigin = DEFAULT_API_ORIGIN } = {}) {
+  const ids = entitlementModelIds(account);
+  const usable = (model) => {
+    if (model.provider === "amd") return model.activation_required !== true;
+    if (model.standalone === true) return true;
+    return ids.all.has(model.id);
+  };
   const result = {};
   const used = new Set();
-  const seenRaw = new Set();
-  for (const raw of rawModels) {
-    const rawId = typeof raw === "string" ? raw : raw?.id;
-    if (typeof rawId !== "string" || rawId.trim() === "") continue;
-    if (seenRaw.has(rawId)) continue;
-    seenRaw.add(rawId);
-    const baseKey = modelKeyFromRawId(rawId);
+  for (const model of Array.isArray(catalog) ? catalog : []) {
+    if (!model || typeof model.id !== "string" || !model.id || !usable(model)) continue;
+    const bareId = model.id.replace(RAW_PREFIX, "");
+    const known = KNOWN_MODELS[bareId];
+    const baseKey = modelKeyFromRawId(model.id);
     let key = baseKey;
     let suffix = 2;
     while (used.has(key)) key = `${baseKey}-${suffix++}`;
     used.add(key);
-    result[key] = modelFromRaw({ id: rawId });
+
+    const capabilities = Array.isArray(model.capabilities) ? new Set(model.capabilities) : null;
+    const reasoning = capabilities ? capabilities.has("reasoning") : Boolean(known?.reasoning);
+    const toolCall = capabilities ? capabilities.has("function-call") : Boolean(known?.toolCall ?? true);
+    const image = capabilities ? capabilities.has("image-recognition") : Boolean(known?.image);
+    const npm =
+      model.endpoint_type === "anthropic_messages" || model.endpoint_type === "anthropic-messages"
+        ? "@ai-sdk/anthropic"
+        : "@ai-sdk/openai-compatible";
+    const variants = reasoning ? (known?.variants ?? []) : [];
+    const shape = baseModelShape({
+      rawId: model.id,
+      name: typeof model.display_name === "string" && model.display_name ? model.display_name : known?.name ?? bareId,
+      context: positiveInt(model.context_window) ?? known?.context ?? 128_000,
+      output: positiveInt(model.max_output_tokens) ?? known?.output ?? 16_384,
+      reasoning,
+      toolCall,
+      image,
+      variants,
+      npm,
+      apiOrigin,
+    });
+    const isFree = model.provider === "amd" || model.standalone === true || (ids.free.has(model.id) && !ids.paid.has(model.id));
+    if (isFree) shape.free = true;
+    shape.status = "active";
+    result[key] = shape;
   }
   return result;
 }
 
+export function friendlyNameFromAccount(account, fallback) {
+  const candidate =
+    account?.account?.display_name ??
+    account?.account?.name ??
+    account?.account?.nickname ??
+    account?.display_name ??
+    account?.name;
+  if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  if (typeof fallback === "string" && fallback.trim()) return fallback.trim();
+  return "Cherry Plus";
+}
+
 /**
- * Calls the loopback gateway with only the request headers a model call
- * needs. Credentials supplied by Magpie or an upstream agent never reach it.
+ * Translate account entitlement quota pools into Magpie usage windows.
+ * Fields vary between backend releases, so known aliases are accepted and
+ * unknown shapes simply yield fewer fields instead of invented numbers.
  */
-export async function gatewayFetch(endpoint, input, init, { fetchImpl = fetch } = {}) {
-  const base = normalizeEndpoint(endpoint);
-  const rawInput =
-    typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
-  if (typeof rawInput !== "string") {
-    throw new GatewayError("Cherry Plus 网关只接受 HTTP 请求", "GATEWAY_REQUEST");
+export function usageFromAccount(account, auth = {}) {
+  const active = activeEntitlements(account);
+  const paid = active.filter((item) => item.is_free !== true);
+  const primary = paid.find((item) => item.plan?.name === "Cherry Plus") ?? paid[0] ?? active[0];
+  const plan =
+    primary?.plan?.display_name ??
+    primary?.plan?.name ??
+    primary?.plan_name ??
+    primary?.plan?.title;
+  const until = primary?.expires_at ?? primary?.period_end ?? undefined;
+  const windows = [];
+  // Cherry Cloud 2.2.8 returns shared quota pools at account.quota_pools.
+  // Older/synthetic snapshots may nest them under active entitlements.
+  const pools = [
+    ...(Array.isArray(account?.quota_pools) ? account.quota_pools : []),
+    ...active.flatMap((entitlement) =>
+      entitlement.is_free === true && paid.length > 0
+        ? []
+        : Array.isArray(entitlement.quota_pools)
+          ? entitlement.quota_pools
+          : []
+    ),
+  ];
+  const seenPools = new Set();
+  for (const pool of pools) {
+    if (!pool || !Array.isArray(pool.windows)) continue;
+    if (pool.allocation_id && seenPools.has(pool.allocation_id)) continue;
+    if (pool.allocation_id) seenPools.add(pool.allocation_id);
+    const covered = Array.isArray(pool.model_ids) ? pool.model_ids.length : 0;
+    pool.windows.forEach((window, index) => {
+      const limit = Number(window?.limit_units);
+      const usedUnits = Number(window?.used_units);
+      if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(usedUnits)) return;
+      const used = Math.max(0, (usedUnits / limit) * 100);
+      const remaining = Math.max(0, Math.ceil(((limit - usedUnits) / limit) * 100));
+      const entry = {
+        name:
+          pool.display_name ||
+          window.name ||
+          window.label ||
+          (pool.windows.length > 1 ? `月度额度 ${index + 1}` : "月度额度"),
+        used,
+        display: `剩余 ${remaining}%`,
+      };
+      const span = Number(window?.duration_seconds);
+      if (Number.isFinite(span) && span > 0) entry.span = Math.round(span);
+      const resetsAt = window.next_recovery_at ?? window.resets_at ?? window.resetsAt ?? window.period_end ?? primary?.expires_at;
+      if (resetsAt) entry.resetsAt = resetsAt;
+      if (covered > 0) entry.display += ` · 覆盖 ${covered} 个模型`;
+      windows.push(entry);
+    });
   }
-  let target;
-  try {
-    target = new URL(rawInput, `${base}/`);
-  } catch {
-    throw new GatewayError("无法解析发往 Cherry Studio 网关的请求地址", "GATEWAY_REQUEST");
-  }
-  const origin = new URL(base).origin;
-  if (target.origin !== origin || !(target.pathname === "/v1" || target.pathname.startsWith("/v1/"))) {
-    throw new GatewayError("拒绝把请求转发到 Cherry Studio 网关之外的地址", "GATEWAY_ORIGIN");
-  }
+  const result = { windows };
+  if (plan) result.plan = String(plan);
+  if (typeof until === "string" && until) result.until = until;
+  if (auth.displayName) result.user = String(auth.displayName);
+  return result;
+}
 
-  const headers = new Headers(init?.headers);
-  for (const name of [...headers.keys()]) {
-    const lower = name.toLowerCase();
-    if (
-      lower === "authorization" ||
-      lower === "proxy-authorization" ||
-      lower === "x-api-key" ||
-      lower === "cookie" ||
-      lower.startsWith("x-magpie-")
-    ) {
-      headers.delete(name);
+function importErrorMessage(error) {
+  if (error instanceof CloudError) {
+    if (error.code === "INVALID_CREDENTIALS" || error.code === "CREDENTIAL_UNREADABLE") {
+      return "Cherry Studio 登录凭证不可用。请先退出并重新登录一次 Cherry Studio，或设置 CHERRY_STUDIO_CREDENTIAL_FILE。";
     }
+    if (error.code === "SESSION_EXPIRED") {
+      return "Cherry Studio 的 Cherry Cloud 会话已经过期，请先在 Cherry Studio 重新登录一次再导入。";
+    }
+    if (error.code === "NETWORK") {
+      return "无法连接 Cherry Cloud。请检查当前网络或代理后重试导入。";
+    }
+    return `导入 Cherry Cloud 会话失败：${error.message}。`;
   }
-
-  return fetchImpl(target.href, {
-    ...init,
-    headers,
-    redirect: "error",
-  });
+  return "导入 Cherry Cloud 会话时出现内部错误，请重试。";
 }
 
-export function gatewayHelp(endpoint, error) {
-  const detail = error instanceof Error ? error.message : "未知错误";
-  return (
-    `未连接到 Cherry Studio 本地网关（${endpoint}）：${detail}。` +
-    `请先启动 Cherry Studio 并确认 API 网关已开启（默认端口 23333）。` +
-    `如果改过端口，请设置 ${GATEWAY_ENV} 后重新登录。`
-  );
+function browserLoginErrorMessage(error) {
+  if (error instanceof CloudError) {
+    if (error.code === "NETWORK") return "无法连接 Cherry Cloud。请检查当前网络或代理后重试浏览器登录。";
+    if (error.code === "AUTHORIZATION_DENIED") return "Cherry Cloud 浏览器登录未获确认或已取消，请在浏览器中允许授权后重试。";
+    if (error.code === "AUTHORIZATION_EXPIRED") return "浏览器登录等待超时，请在 Magpie 中重新点击登录。";
+    if (error.code === "AUTHORIZATION_CANCELLED") return "浏览器登录已取消。";
+    if (error.code === "CLIENT_SIGNER_UNAVAILABLE" || error.code === "AUTHORIZATION_INVALID") return error.message;
+    return `${error.message}（${error.code}）。`;
+  }
+  return "浏览器登录过程中出现内部错误，请重试。";
 }
+
+/**
+ * Factory keeps network/OS dependencies injectable for unit tests. The real
+ * entry point calls this with no overrides.
+ */
+export function createCherryPlusPlugin(deps = {}) {
+  const fetchImpl = deps.fetchImpl ?? ((input, init) => fetch(input, init));
+  const getMachine = deps.getMachineCode ?? getMachineCode;
+  const now = deps.now ?? (() => Date.now());
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  const refreshOptions = { fetchImpl, now, ...(deps.sleep ? { sleep: deps.sleep } : {}) };
+  const apiOrigin = normalizeApiOrigin(deps.apiOrigin ?? DEFAULT_API_ORIGIN);
+
+  return async function CherryPlusPlugin(input, options) {
+    const alias =
+      (typeof options?.accountLabel === "string" && options.accountLabel.trim()) ||
+      (typeof env.CHERRY_PLUS_ACCOUNT_NAME === "string" && env.CHERRY_PLUS_ACCOUNT_NAME.trim()) ||
+      "";
+
+    const refreshAndMirror = async (auth) => {
+      const updates = await refreshProductSession(auth, refreshOptions);
+      const next = { ...auth, ...updates };
+      if (auth.credentialPath) {
+        try {
+          mirrorCredential(auth.credentialPath, auth, updates);
+        } catch {
+          // The Magpie copy is authoritative; mirroring is crash-recovery aid.
+        }
+      }
+      return next;
+    };
+
+    const authorizeByImport = async ({ signal } = {}) => {
+      try {
+                const credentialPath =
+                  deps.credentialPath ?? findCredentialFile({ env });
+                if (!credentialPath) {
+                  return {
+                    type: "failed",
+                    error:
+                      "没有找到 Cherry Studio 登录凭证。首次迁移请在 Cherry Studio 登录一次，或设置 " +
+                      CREDENTIAL_ENV +
+                      " 指向 cherry-account.json；导入完成后运行插件不再需要 Cherry Studio。",
+                  };
+                }
+                const credential = readCredential(credentialPath);
+                const machineCode = await getMachine();
+                if (!/^[A-Za-z0-9_-]{43}$/.test(machineCode)) {
+                  throw new CloudError("无法生成 Cherry Cloud 设备机器码", { code: "MACHINE_ID_UNAVAILABLE" });
+                }
+                const baseAuth = {
+                  refresh: credential.session.refreshToken,
+                  sessionId: credential.session.sessionId,
+                  apiOrigin: credential.session.apiOrigin,
+                  deviceId: credential.session.deviceId,
+                  devicePrivateKey: credential.devicePrivateKey,
+                  machineCode,
+                };
+                // Exchange the imported rotating refresh token once. Persist
+                // the rotated result to the original credential file before
+                // returning, so a failure to save in Magpie is recoverable.
+                const updates = await refreshProductSession(baseAuth, { ...refreshOptions, signal });
+                const activeAuth = { ...baseAuth, ...updates };
+                let account = null;
+                try {
+                  account = await fetchAccountSnapshot(activeAuth, { fetchImpl, signal });
+                } catch {
+                  // The credential file still has a usable label; the account
+                  // hook will retry on its next invocation.
+                }
+                const label = alias || friendlyNameFromAccount(account, credential.session.displayName);
+                try {
+                  mirrorCredential(credentialPath, { ...credential, ...baseAuth }, updates);
+                } catch {
+                  // Magpie's saved copy below is authoritative.
+                }
+                return {
+                  url: "",
+                  instructions: `已导入 ${label} 的 Cherry Cloud 会话；后续调用不再需要 Cherry Studio 运行`,
+                  method: "auto",
+                  async callback() {
+                    return {
+                      type: "success",
+                      refresh: updates.refresh,
+                      access: updates.access,
+                      expires: updates.expires,
+                      sessionId: updates.sessionId,
+                      sessionExpiresAt: updates.sessionExpiresAt,
+                      apiOrigin: credential.session.apiOrigin,
+                      deviceId: credential.session.deviceId,
+                      devicePrivateKey: credential.devicePrivateKey,
+                      devicePublicKey: credential.devicePublicKey,
+                      machineCode,
+                      vendorAccountId: credential.session.accountId,
+                      accountId: label,
+                      displayName: label,
+                      credentialPath,
+                    };
+                  },
+                };
+      } catch (error) {
+        return { type: "failed", error: importErrorMessage(error).slice(0, 500) };
+      }
+    };
+
+    const authorizeByBrowser = async (_inputs, { signal } = {}) => {
+      let signer;
+      try {
+        signer = (deps.resolveClientSigner ?? resolveClientSigner)({
+          platform,
+          env,
+          home: deps.home ?? os.homedir(),
+        });
+      } catch (error) {
+        // If the official desktop signer cannot be located, an already logged-in
+        // Cherry Studio session is still a useful one-time migration path.
+        const imported = await authorizeByImport({ signal });
+        if (imported.type !== "failed") return imported;
+        const why =
+          error instanceof CloudError && error.code === "CLIENT_SIGNER_UNAVAILABLE"
+            ? "独立浏览器登录需要官方 Cherry Studio 客户端自带的登录签名：请安装官方桌面版一次，或用 CHERRY_STUDIO_APP_ASAR / CHERRY_STUDIO_CLIENT_SECRET 指定其资源。"
+            : "无法准备浏览器登录所需的客户端签名。";
+        return { type: "failed", error: `${why} ${imported.error ?? ""}`.trim().slice(0, 500) };
+      }
+      try {
+        const machineCode = await getMachine();
+        const started = await (deps.startBrowserAuthorization ?? startBrowserAuthorization)({
+          apiOrigin,
+          clientSecret: signer.secret,
+          machineCode,
+          platform,
+          clientVersion: CLIENT_VERSION,
+          fetchImpl,
+          now,
+          signal,
+        });
+        if (signal && typeof signal.addEventListener === "function") {
+          signal.addEventListener("abort", () => started.cancel?.(), { once: true });
+        }
+        return {
+          url: started.url,
+          instructions: "请在浏览器中登录或确认 Cherry Cloud 授权；完成后回到 Magpie，插件会建立独立的设备会话。",
+          method: "auto",
+          async callback(_code, { signal: callbackSignal } = {}) {
+            try {
+              const result = await started.complete(callbackSignal ?? signal);
+              const account = result.accountSnapshot;
+              const label = alias || friendlyNameFromAccount(account);
+              return {
+                type: "success",
+                refresh: result.updates.refresh,
+                access: result.updates.access,
+                expires: result.updates.expires,
+                sessionId: result.updates.sessionId,
+                sessionExpiresAt: result.updates.sessionExpiresAt,
+                apiOrigin: result.apiOrigin,
+                deviceId: result.deviceId,
+                devicePrivateKey: result.device.privateKey,
+                devicePublicKey: result.device.publicKey,
+                machineCode,
+                vendorAccountId: account?.account?.id,
+                accountId: label,
+                displayName: label,
+              };
+            } catch (error) {
+              return { type: "failed", error: browserLoginErrorMessage(error).slice(0, 500) };
+            }
+          },
+        };
+      } catch (error) {
+        return { type: "failed", error: browserLoginErrorMessage(error).slice(0, 500) };
+      }
+    };
+
+    return {
+      config: async (cfg) => {
+        cfg.provider ??= {};
+        cfg.provider[PROVIDER_ID] ??= {
+          name: "Cherry Plus",
+          npm: "@ai-sdk/openai-compatible",
+          api: `${apiOrigin}/v1`,
+          models: buildFallbackModels(apiOrigin),
+        };
+      },
+
+      auth: {
+        provider: PROVIDER_ID,
+        refreshLead: 120_000,
+        methods: [
+          {
+            type: "oauth",
+            label: "浏览器登录 Cherry Cloud（独立设备会话）",
+            authorize: authorizeByBrowser,
+          },
+        ],
+
+        async refresh(auth) {
+          const next = await refreshAndMirror(auth);
+          return {
+            access: next.access,
+            refresh: next.refresh,
+            expires: next.expires,
+            sessionId: next.sessionId,
+            sessionExpiresAt: next.sessionExpiresAt,
+          };
+        },
+
+        async loader(getAuth) {
+          const auth = await getAuth();
+          if (auth?.type !== "oauth" || typeof auth.access !== "string" || typeof auth.devicePrivateKey !== "string") {
+            return {};
+          }
+          const origin = normalizeApiOrigin(auth.apiOrigin);
+          return {
+            baseURL: `${origin}/v1`,
+            apiKey: auth.access,
+            async fetch(request, init) {
+              const raw = typeof request === "string" ? request : request instanceof URL ? request.href : request?.url;
+              if (typeof raw !== "string") throw new CloudError("Cherry Cloud 只接受 HTTP 请求", { code: "REQUEST_INVALID" });
+              let target;
+              try {
+                target = new URL(raw);
+              } catch {
+                throw new CloudError("Cherry Cloud 请求地址无效", { code: "REQUEST_INVALID" });
+              }
+              if (target.origin !== origin || !["/v1/chat/completions", "/v1/messages"].includes(target.pathname)) {
+                throw new CloudError("拒绝转发到 Cherry Cloud 推理接口之外的地址", { code: "ORIGIN_MISMATCH" });
+              }
+              const method = (init?.method ?? "GET").toUpperCase();
+              if (method !== "POST") throw new CloudError("Cherry Cloud 推理请求必须使用 POST", { code: "REQUEST_INVALID" });
+              return cloudRequest(auth, target.href, {
+                method,
+                body: init?.body ?? Buffer.alloc(0),
+                headers: init?.headers,
+                bearer: true,
+                idempotencyKey: createIdempotencyKey(),
+                fetchImpl,
+                signal: init?.signal,
+                timeoutMs: 0,
+              });
+            },
+          };
+        },
+
+        async usage(getAuth) {
+          const auth = await getAuth();
+          if (auth?.type !== "oauth" || !auth.access) return { windows: [] };
+          try {
+            const account = await fetchAccountSnapshot(auth, { fetchImpl });
+            return usageFromAccount(account, auth);
+          } catch (error) {
+            return {
+              windows: [],
+              error: error instanceof CloudError ? error.message : "暂时无法读取 Cherry Cloud 用量",
+            };
+          }
+        },
+      },
+
+      provider: {
+        id: PROVIDER_ID,
+        async models(provider, { auth } = {}) {
+          if (auth?.type !== "oauth" || !auth.access) return provider.models;
+          const account = await fetchAccountSnapshot(auth, { fetchImpl });
+          const catalog = await fetchModelCatalog(auth, { fetchImpl });
+          const models = buildModelsFromCatalog(catalog, account, {
+            apiOrigin: normalizeApiOrigin(auth.apiOrigin),
+          });
+          if (Object.keys(models).length === 0) {
+            throw new CloudError("Cherry Cloud 目录中没有当前账号可用的模型", { code: "NO_ENTITLED_MODELS" });
+          }
+          return models;
+        },
+      },
+    };
+  };
+}
+
+export const _internal = {
+  CATALOG_PATH,
+  CREDENTIAL_ENV,
+  CloudError,
+  cloudRequest,
+  createCherryPlusPlugin,
+  createIdempotencyKey,
+  entitlementModelIds,
+  fetchAccountSnapshot,
+  fetchModelCatalog,
+  friendlyNameFromAccount,
+  buildFallbackModels,
+  buildModelsFromCatalog,
+  modelKeyFromRawId,
+  usageFromAccount,
+};
