@@ -1,0 +1,26 @@
+# Local evidence and secrets never belong in the public repository
+*.har
+*.har.gz
+.env
+.env.*
+!.env.example
+.private/
+secrets/
+credentials/
+*cherry-account*.json
+**/plugin-auth.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Tooling / OS
+node_modules/
+coverage/
+.DS_Store
+Thumbs.db
+*.tmp
