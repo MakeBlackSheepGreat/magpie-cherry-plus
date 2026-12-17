@@ -155,7 +155,7 @@ SECURITY.md            隐私与漏洞报告约定
 
 ```powershell
 magpie plugin logout cherry-plus
-magpie plugin rm cherry-plus
+magpie plugin rm magpie-cherry-plus
 ```
 
 ## 许可证
