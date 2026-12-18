@@ -39,7 +39,7 @@ const COMPLETION_HTML = [
 
 export function platformName(platform = process.platform) {
   if (platform === "win32") return "windows";
-  if (platform === "darwin") return "macos";
+  if (platform === "darwin") return "darwin";
   if (platform === "linux") return "linux";
   throw new CloudError("当前平台不支持 Cherry Cloud 浏览器登录", { code: "PLATFORM_UNSUPPORTED" });
 }
