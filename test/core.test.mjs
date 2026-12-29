@@ -1001,3 +1001,10 @@ test("plugin browser authorize returns the host URL and saves its own session wi
   assert.equal(saved.machineCode, id.machineCode);
   assert.equal(saved.expires, updates.expires);
 });
+
+test("platformName maps desktop OS identifiers expected by Cherry Cloud", () => {
+  assert.equal(api.platformName("win32"), "windows");
+  assert.equal(api.platformName("darwin"), "darwin");
+  assert.equal(api.platformName("linux"), "linux");
+  assert.throws(() => api.platformName("freebsd"), (error) => error.code === "PLATFORM_UNSUPPORTED");
+});
