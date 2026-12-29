@@ -13,6 +13,7 @@ npm run check
 
 - Node 22+ 原生测试，无 npm 安装步骤；Magpie 用自带 Bun 运行。
 - 本地安装 `magpie plugin add <仓库绝对路径>`，登录 `magpie plugin login cherry-plus`。
+- 发布到 npm：`npm publish --registry=https://registry.npmjs.org --access public`；推送 `v*` tag 时 `.github/workflows/publish.yml` 会用 npm trusted publishing 自动发布（需先在 npmjs.com 包设置里配置 trusted publisher）。
 - 修改代码后桌面 Magpie 或 CLI 宿主可能是旧进程；插件页关开或重新登录。真实推理只做最小次数。
 
 ## 布局与硬性不变量

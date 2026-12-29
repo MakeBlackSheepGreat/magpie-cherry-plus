@@ -1,0 +1,28 @@
+name: publish
+
+# 首次发布需在本机手动执行 npm login && npm publish。
+# 发布后到 npmjs.com 的包设置里配置 Trusted Publisher：
+#   GitHub Actions / MakeBlackSheepGreat / magpie-cherry-plus / publish.yml
+# 之后推送 v* tag 即可由 OIDC 自动发布，无需 NPM_TOKEN。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      - run: npm test
+      - run: npm publish --access public
