@@ -1,6 +1,6 @@
 {
   "name": "magpie-cherry-plus",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Magpie provider plugin: standalone Cherry Plus client with device-signed Cloud requests and real quota display",
   "type": "module",
   "main": "./index.mjs",

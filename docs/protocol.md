@@ -50,7 +50,7 @@ machineCode = base64url(HMAC-SHA256(
 ))
 ```
 
-这里参与 HMAC 的是 Node 的 `process.platform` 原值（官方 Windows 构建为 `win32`，另有 `darwin`、`linux`）；授权请求 JSON 里的 `platform` 才使用映射后的 `windows`/`macos`/`linux`。机器码避免把原始系统 UUID 直接发给云端；新实现应生成并持久化自己的设备密钥和机器标识，不要记录或输出本机原始 UUID。
+这里参与 HMAC 的是 Node 的 `process.platform` 原值（官方 Windows 构建为 `win32`，另有 `darwin`、`linux`）；授权请求 JSON 里的 `platform` 映射为 `windows`/`darwin`/`linux`（官方 `CherryCloudService.platformName()` 在 macOS 返回 `darwin`；`macos` 只属于另一个 portal 登录接口，不能混用）。机器码避免把原始系统 UUID 直接发给云端；新实现应生成并持久化自己的设备密钥和机器标识，不要记录或输出本机原始 UUID。
 
 ### 2.2 请求签名 v2
 
