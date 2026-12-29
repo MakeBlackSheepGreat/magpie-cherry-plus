@@ -99,6 +99,24 @@ function positiveInt(value) {
   return Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
+function isUsableOAuthAuth(auth) {
+  return auth?.type === "oauth" && typeof auth.access === "string" && typeof auth.devicePrivateKey === "string";
+}
+
+async function requestBodyBytes(body) {
+  if (body === undefined || body === null) return Buffer.alloc(0);
+  if (typeof body === "string") return Buffer.from(body, "utf8");
+  if (Buffer.isBuffer(body)) return body;
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  if (typeof body === "object" && typeof body[Symbol.asyncIterator] === "function") {
+    const chunks = [];
+    for await (const chunk of body) chunks.push(await requestBodyBytes(chunk));
+    return Buffer.concat(chunks);
+  }
+  return Buffer.from(String(body), "utf8");
+}
+
 function variantsObject(levels) {
   return levels?.length ? Object.fromEntries(levels.map((level) => [level, {}])) : undefined;
 }
@@ -529,14 +547,22 @@ export function createCherryPlusPlugin(deps = {}) {
         },
 
         async loader(getAuth) {
-          const auth = await getAuth();
-          if (auth?.type !== "oauth" || typeof auth.access !== "string" || typeof auth.devicePrivateKey !== "string") {
+          const initialAuth = await getAuth();
+          if (!isUsableOAuthAuth(initialAuth)) {
             return {};
           }
-          const origin = normalizeApiOrigin(auth.apiOrigin);
+          const origin = normalizeApiOrigin(initialAuth.apiOrigin);
+          const currentAuth = async (fallback) => {
+            try {
+              const next = await getAuth();
+              return isUsableOAuthAuth(next) ? next : fallback;
+            } catch {
+              return fallback;
+            }
+          };
           return {
             baseURL: `${origin}/v1`,
-            apiKey: auth.access,
+            apiKey: initialAuth.access,
             async fetch(request, init) {
               const raw = typeof request === "string" ? request : request instanceof URL ? request.href : request?.url;
               if (typeof raw !== "string") throw new CloudError("Cherry Cloud 只接受 HTTP 请求", { code: "REQUEST_INVALID" });
@@ -551,16 +577,41 @@ export function createCherryPlusPlugin(deps = {}) {
               }
               const method = (init?.method ?? "GET").toUpperCase();
               if (method !== "POST") throw new CloudError("Cherry Cloud 推理请求必须使用 POST", { code: "REQUEST_INVALID" });
-              return cloudRequest(auth, target.href, {
-                method,
-                body: init?.body ?? Buffer.alloc(0),
-                headers: init?.headers,
-                bearer: true,
-                idempotencyKey: createIdempotencyKey(),
-                fetchImpl,
-                signal: init?.signal,
-                timeoutMs: 0,
-              });
+              // A request can be sent with an access token that is then rotated
+              // before the response arrives. Re-read the host's latest auth on
+              // 401 and replay once with the same body and idempotency key.
+              const body = await requestBodyBytes(init?.body);
+              const idempotencyKey = createIdempotencyKey();
+              const send = (auth) =>
+                cloudRequest(auth, target.href, {
+                  method,
+                  body,
+                  headers: init?.headers,
+                  bearer: true,
+                  idempotencyKey,
+                  fetchImpl,
+                  signal: init?.signal,
+                  timeoutMs: 0,
+                });
+              let auth = await currentAuth(initialAuth);
+              const usedAccess = auth.access;
+              let response = await send(auth);
+              if (response.status === 401) {
+                const refreshed = await currentAuth(auth);
+                if (
+                  refreshed.access !== usedAccess &&
+                  normalizeApiOrigin(refreshed.apiOrigin) === origin
+                ) {
+                  try {
+                    await response.body?.cancel?.();
+                  } catch {
+                    // The failed response no longer matters once it is replayed.
+                  }
+                  auth = refreshed;
+                  response = await send(auth);
+                }
+              }
+              return response;
             },
           };
         },

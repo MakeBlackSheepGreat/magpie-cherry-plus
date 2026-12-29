@@ -1008,3 +1008,142 @@ test("platformName maps desktop OS identifiers expected by Cherry Cloud", () => 
   assert.equal(api.platformName("linux"), "linux");
   assert.throws(() => api.platformName("freebsd"), (error) => error.code === "PLATFORM_UNSUPPORTED");
 });
+
+function oauthRecord(id, access, refresh) {
+  return {
+    type: "oauth",
+    access,
+    refresh,
+    apiOrigin: ORIGIN,
+    deviceId: "00000000-0000-4000-8000-000000000003",
+    devicePrivateKey: id.privateKey,
+    machineCode: id.machineCode,
+    sessionId: "00000000-0000-4000-8000-000000000002",
+    accountId: "Tester",
+  };
+}
+
+test("loader replays an in-flight request once with the refreshed auth after a 401", async () => {
+  const id = identity();
+  let stored = oauthRecord(id, "access-1", "refresh-1");
+  const renewed = oauthRecord(id, "access-2", "refresh-2");
+  const sent = [];
+  const fetchImpl = async (url, init) => {
+    const target = new URL(String(url));
+    const h = new Headers(init.headers);
+    const body = Buffer.from(init.body);
+    sent.push({ auth: h.get("authorization"), body, key: h.get("idempotency-key") });
+    verifyDeviceSignature({
+      id,
+      headers: h,
+      method: init.method,
+      target: target.pathname,
+      body,
+      idempotencyKey: h.get("idempotency-key"),
+    });
+    if (sent.length === 1) {
+      // The host rotated tokens while this request was in flight.
+      stored = renewed;
+      return json(
+        { error: { message: "Cherry Plus: Authentication is required." } },
+        { status: 401, headers: { "Cherry-Error-Code": "AUTH_REQUIRED" } }
+      );
+    }
+    return new Response('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n', {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+  const factory = api.createCherryPlusPlugin({
+    fetchImpl,
+    getMachineCode: async () => id.machineCode,
+    resolveClientSigner: noClientSigner,
+  });
+  const hooks = await factory({}, {});
+  const loader = await hooks.auth.loader(async () => stored);
+  const body = JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "ping" }], stream: true });
+  const response = await loader.fetch(`${ORIGIN}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Authorization: "Bearer inbound" },
+    body,
+  });
+  assert.equal(response.status, 200);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].auth, "Bearer access-1");
+  assert.equal(sent[1].auth, "Bearer access-2");
+  assert.deepEqual(sent[1].body, sent[0].body);
+  assert.equal(sent[1].key, sent[0].key);
+  assert.match(await response.text(), /ok/);
+});
+
+test("loader uses the host's latest auth snapshot for each new request", async () => {
+  const id = identity();
+  let stored = oauthRecord(id, "access-1", "refresh-1");
+  const fetchImpl = async (url, init) => {
+    const h = new Headers(init.headers);
+    assert.equal(h.get("authorization"), "Bearer access-2");
+    return json({ ok: true });
+  };
+  const factory = api.createCherryPlusPlugin({
+    fetchImpl,
+    getMachineCode: async () => id.machineCode,
+    resolveClientSigner: noClientSigner,
+  });
+  const hooks = await factory({}, {});
+  const loader = await hooks.auth.loader(async () => stored);
+  stored = oauthRecord(id, "access-2", "refresh-2");
+  const response = await loader.fetch(`${ORIGIN}/v1/chat/completions`, { method: "POST", body: "{}" });
+  assert.equal(response.status, 200);
+});
+
+test("loader does not loop on 401 when the host has no newer auth snapshot", async () => {
+  const id = identity();
+  const auth = oauthRecord(id, "access-only", "refresh-only");
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return json(
+      { error: { message: "Cherry Plus: Authentication is required." } },
+      { status: 401, headers: { "Cherry-Error-Code": "AUTH_REQUIRED" } }
+    );
+  };
+  const factory = api.createCherryPlusPlugin({
+    fetchImpl,
+    getMachineCode: async () => id.machineCode,
+    resolveClientSigner: noClientSigner,
+  });
+  const hooks = await factory({}, {});
+  const loader = await hooks.auth.loader(async () => auth);
+  const response = await loader.fetch(`${ORIGIN}/v1/chat/completions`, { method: "POST", body: "{}" });
+  assert.equal(response.status, 401);
+  assert.equal(calls, 1);
+  assert.match(await response.text(), /Authentication is required/);
+});
+
+test("loader returns the second 401 instead of retrying indefinitely", async () => {
+  const id = identity();
+  let stored = oauthRecord(id, "access-1", "refresh-1");
+  const renewed = oauthRecord(id, "access-2", "refresh-2");
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    stored = renewed;
+    return json({ error: { message: "Cherry Plus: Authentication is required." } }, { status: 401 });
+  };
+  const factory = api.createCherryPlusPlugin({
+    fetchImpl,
+    getMachineCode: async () => id.machineCode,
+    resolveClientSigner: noClientSigner,
+  });
+  const hooks = await factory({}, {});
+  const loader = await hooks.auth.loader(async () => stored);
+  // First attempt starts with the older snapshot, the replay uses the new one, then stops.
+  const first = await loader.fetch(`${ORIGIN}/v1/chat/completions`, { method: "POST", body: "{}" });
+  assert.equal(first.status, 401);
+  assert.equal(calls, 2);
+  // Subsequent request starts with the new snapshot and fails once, no loop.
+  calls = 0;
+  const second = await loader.fetch(`${ORIGIN}/v1/chat/completions`, { method: "POST", body: "{}" });
+  assert.equal(second.status, 401);
+  assert.equal(calls, 1);
+});
