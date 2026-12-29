@@ -558,7 +558,7 @@ test("usage projection shows plan, reset date and percentage from real quota fie
   assert.equal(usage.windows[0].span, 2_700_000);
   assert.equal(usage.windows[0].resetsAt, "2027-06-01T00:00:00Z");
   assert.equal(api.friendlyNameFromAccount(SAMPLE_ACCOUNT, "fallback"), "Tester");
-  assert.equal(api.friendlyNameFromAccount(null, "192****0000"), "192****0000");
+  assert.equal(api.friendlyNameFromAccount(null, "masked-user"), "masked-user");
 });
 
 test("plugin imports credentials, rotates/mirrors, lists models and signs inference without Cherry Studio", async () => {
