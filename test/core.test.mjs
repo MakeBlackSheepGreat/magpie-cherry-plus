@@ -191,7 +191,7 @@ const SAMPLE_ACCOUNT = {
       status: "active",
       plan_name: "Cherry Plus",
       starts_at: "2026-12-01T00:00:00Z",
-      expires_at: "2027-01-17T15:59:59Z",
+      expires_at: "2027-06-01T00:00:00Z",
       is_free: false,
       model_ids: PAID_IDS,
     },
@@ -218,8 +218,8 @@ const SAMPLE_ACCOUNT = {
           limit_units: 160_000_000,
           used_units: 40_000_000,
           remaining_units: 120_000_000,
-          period_end: "2027-01-17T15:59:59Z",
-          next_recovery_at: "2027-01-17T15:59:59Z",
+          period_end: "2027-06-01T00:00:00Z",
+          next_recovery_at: "2027-06-01T00:00:00Z",
         },
       ],
     },
@@ -550,13 +550,13 @@ test("usage projection shows plan, reset date and percentage from real quota fie
   const usage = api.usageFromAccount(SAMPLE_ACCOUNT, { displayName: "Tester" });
   assert.equal(usage.plan, "Cherry Plus");
   assert.equal(usage.user, "Tester");
-  assert.equal(usage.until, "2027-01-17T15:59:59Z");
+  assert.equal(usage.until, "2027-06-01T00:00:00Z");
   assert.equal(usage.windows.length, 1);
   assert.equal(usage.windows[0].name, "Plus 月度共享额度");
   assert.equal(usage.windows[0].used, 25);
   assert.equal(usage.windows[0].display, "剩余 75% · 覆盖 4 个模型");
   assert.equal(usage.windows[0].span, 2_700_000);
-  assert.equal(usage.windows[0].resetsAt, "2027-01-17T15:59:59Z");
+  assert.equal(usage.windows[0].resetsAt, "2027-06-01T00:00:00Z");
   assert.equal(api.friendlyNameFromAccount(SAMPLE_ACCOUNT, "fallback"), "Tester");
   assert.equal(api.friendlyNameFromAccount(null, "192****0000"), "192****0000");
 });

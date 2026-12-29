@@ -177,7 +177,7 @@ Content-Type: application/json
 认证请求（Bearer + 设备签名）：
 
 - `GET /api/v1/account`：账号快照。实测顶层为 `measured_at, account, session, device, entitlements, quota_pools`。`account` 有 `id,status,display_name`（实测桌面接口返回脱敏手机号，不提供网页昵称）；`entitlements[]` 含 `plan_id,plan_name,is_free,status,model_ids,starts_at,expires_at`。**共享额度池在顶层 `quota_pools[]`**，不是嵌套在 entitlement 内。
-- 实测顶层额度对象：`{allocation_id,display_name:"Plus 月度共享额度",measurement_kind:"money",currency:"CNY",model_ids:[...],windows:[{window_type:"subscription_month",duration_seconds,limit_units:160000000,used_units,active_reserved_units,remaining_units,period_start,period_end,next_recovery_at}]}`。真实余额百分比 = `(limit_units-used_units)/limit_units`；不能把嵌套空数组误当作“无额度”。
+- 顶层额度对象示例：`{allocation_id,display_name:"Plus 月度共享额度",measurement_kind:"money",currency:"CNY",model_ids:[...],windows:[{window_type:"subscription_month",duration_seconds,limit_units,used_units,active_reserved_units,remaining_units,period_start,period_end,next_recovery_at}]}`。真实余额百分比 = `(limit_units-used_units)/limit_units`；不能把嵌套空数组误当作“无额度”。
 - `GET /v1/models?limit=1000&catalog=full`：完整已发布模型目录。旧客户端不带 `catalog=full` 时服务端只给已有权益的旧列表。客户端请求可选带 `anthropic-version: 2023-06-01`。
 - `GET /api/v1/account/plans`：账号套餐权益的展示数据。
 - `GET /api/v1/public/plans`：无需会话的公开套餐说明。
@@ -218,7 +218,7 @@ Content-Type: application/json
 2. 浏览器打开 `authorization_url` 完成登录/确认，随后重定向到 `http://127.0.0.1:<callback_port>/cloud-auth/callback?authorization_id=...&state=...&handoff_code=...`（错误时为 `error`）。插件只在回环随机端口接收一次，校验 state 与 authorization_id。
 3. `POST {origin}/api/v1/desktop/authorizations/{authorization_id}/exchange`，JSON 是 `{state,handoff_code,code_verifier}`，同样用客户端 HMAC。成功回复 `{token_set, account}`；`account.device.id` 是服务端给这把新设备的 UUID。
 
-Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `type:"oauth"` 保存到自己的 `plugin-auth.json`，不含 `credentialPath`。这是与官方客户端并存的第二把设备密钥/会话。2026-12-17 通过 `magpie plugin login cherry-plus` 实测：Magpie 自动打开默认 Edge，浏览器已有会话自动确认，命令行随后显示登录成功；保存的新 device id 与导入会话不同，`hasCredentialPath=false`。强制到期后 `magpie quota cherry-plus` 触发 `auth.refresh`，成功轮换且有效期恢复到约 600 秒。
+Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `type:"oauth"` 保存到自己的 `plugin-auth.json`，不含 `credentialPath`。这是与官方客户端并存的第二把设备密钥/会话。实测 `magpie plugin login cherry-plus`：Magpie 自动打开默认浏览器，浏览器已有会话自动确认，命令行随后显示登录成功；保存的新 device id 与导入会话不同，`hasCredentialPath=false`。强制到期后 `magpie quota cherry-plus` 触发 `auth.refresh`，成功轮换且有效期恢复到约 600 秒。
 
 **客户端 HMAC secret 的处理**：需要握手但 secret 是官方发行物。插件仓库不含该值。运行时从本机官方客户端资源在内存中解析签名：
 
@@ -229,7 +229,7 @@ Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `ty
 
 ### 4.2 模型目录、权益与额度（真实字段）
 
-认证 `GET /api/v1/account` 与 `GET /v1/models?limit=1000&catalog=full`。2026-12-17 实测账号目录 8 项：4 个付费 Plus、`standalone:true` 的 `deepseek-v4.1-flash(free)`、3 个 `provider:"amd"` 且 `activation_required:true` 的锁定模型。插件按活跃 entitlement 的 `model_ids` + standalone/AMD 可用性过滤，输出 5 个：
+认证 `GET /api/v1/account` 与 `GET /v1/models?limit=1000&catalog=full`。实测目录包含付费 Plus、`standalone:true` 的免费模型以及 `provider:"amd"` 的模型；插件按活跃 entitlement 的 `model_ids` + standalone/AMD 可用性过滤。当时观察到 5 个可用模型：
 
 | 线协议 id | 显示名 | 上下文 | 最大输出 | capabilities |
 | --- | --- | --- | --- | --- |
@@ -241,7 +241,7 @@ Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `ty
 
 目录不含推理档位。插件为已知 Plus 模型补充档位（DeepSeek 四个含 none、GLM 三个、Qwen 不列），并映射实时 `capabilities`。`endpoint_type` 实测为连字符：`openai-chat-completions` → `@ai-sdk/openai-compatible`，`anthropic-messages` → `@ai-sdk/anthropic`。Magpie host 用模型键覆盖顶层 id，故返回对象必须带原始 `api.id` 与 `api.npm`、`api.url`；`deepseek-v4.1-flash-free` 的线协议 id 必须保留 `(free)`。
 
-真实用量字段与投影已在第 3 节及 README 记录：顶层 `quota_pools[].windows[]` 为 money/CNY 单位，`used_units/limit_units` 得出已用百分比；`resetsAt=next_recovery_at`，`until=entitlement.expires_at`，`plan=plan_name`。2026-12-17 实测剩余 100%，重置 `2027-01-17T15:59:59Z`。
+真实用量字段与投影已在第 3 节记录：顶层 `quota_pools[].windows[]` 为 money/CNY 单位，`used_units/limit_units` 得出已用百分比；`resetsAt=next_recovery_at`，`until=entitlement.expires_at`，`plan=plan_name`。具体数值与重置时间随账号和周期变化，不在文档中固定。
 
 ### 4.3 实测推理与边界
 

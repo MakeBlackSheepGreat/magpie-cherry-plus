@@ -39,7 +39,7 @@ npm run check
   - `auth.refresh(auth)` 返回 `{access,refresh,expires,sessionId,sessionExpiresAt}`；仅 auth.credentialPath 存在时镜像文件；失败不得丢已轮换令牌。`auth.usage` 用 `fetchAccountSnapshot` + `usageFromAccount`。
   - `loader` 仅接受已保存 `type:"oauth"` 有 access/devicePrivateKey 的记录。`baseURL=<origin>/v1`，apiKey 可传当前 access，但自定义 fetch 会剥离再重签。只允许 POST `/v1/chat/completions`、`/v1/messages`，每次新 Idempotency-Key，传 AbortSignal，`timeoutMs:0`。
   - `provider.models` 认证请求 `/api/v1/account` 与 `/v1/models?limit=1000&catalog=full`，过滤账号可用模型。真实 `endpoint_type` 用连字符 `openai-chat-completions`/`anthropic-messages`，兼容下划线；映射 `@ai-sdk/anthropic` 或 `@ai-sdk/openai-compatible`。模型必须保留原始 `api.id`（`deepseek-v4.1-flash(free)` 括号）、`api.npm`、`api.url`；顶层 id 会被 host 覆盖为键。
-  - 可用：活跃 entitlement 的 `model_ids`，或 `standalone:true`，或 AMD 且 `activation_required!==true`。实际目录 8 项含 3 个锁定 AMD，只暴露 5 个。能力：caps `reasoning`/`function-call`/`image-recognition`。目录无推理档位，`KNOWN_MODELS` 只补充已公开档位。
+  - 可用：活跃 entitlement 的 `model_ids`，或 `standalone:true`，或 AMD 且 `activation_required!==true`。目录可能包含锁定或未激活模型，按权益过滤后只暴露当前账号可用的模型。能力：caps `reasoning`/`function-call`/`image-recognition`。目录无推理档位，`KNOWN_MODELS` 只补充已公开档位。
   - `usageFromAccount`：真实快照 `entitlements[]` 有 `status,is_free,plan_name,expires_at,model_ids`；共享额度在**顶层** `account.quota_pools[].windows[]`（`limit_units,used_units,duration_seconds,period_end,next_recovery_at,currency`）。保留嵌套兼容但主路径必须读顶层。按真实比值显示，不编造用量。
 
 ## 隐私与安全红线
