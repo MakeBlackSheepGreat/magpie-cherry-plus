@@ -3,6 +3,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   mkdtempSync,
   openSync,
   readSync,
@@ -18,6 +19,7 @@ import {
   createDeviceKeyPair,
   DEFAULT_API_ORIGIN,
   normalizeApiOrigin,
+  responseErrorCode,
   validateTokenSet,
 } from "./cloud.mjs";
 
@@ -28,6 +30,9 @@ export const CLIENT_ID = "cherry-studio";
 
 const LOOPBACK_HOST = "127.0.0.1";
 const CALLBACK_PATH = "/cloud-auth/callback";
+const MAX_ASAR_HEADER_BYTES = 64 * 1024 * 1024;
+const MAX_ASAR_ENTRY_BYTES = 64 * 1024 * 1024;
+const TRUSTED_AUTH_HOSTS = new Set(["accounts.cherryai.com.cn", "accounts.cherryai.com"]);
 
 const COMPLETION_HTML = [
   "<!doctype html>",
@@ -36,6 +41,9 @@ const COMPLETION_HTML = [
   '<style>body{font:16px system-ui,sans-serif;max-width:36rem;margin:15vh auto;padding:0 1.5rem;color:#202124}h1{font-size:1.4rem}</style>',
   "</head><body><h1>Cherry Plus 登录完成</h1><p>授权已交给 Magpie。可以关闭这个标签页，返回 Magpie 继续使用。</p></body></html>",
 ].join("");
+
+const INVALID_CALLBACK_HTML =
+  "<!doctype html><meta charset=utf-8><p>Cherry Plus 登录未完成或回调无效，请回到 Magpie 重试。</p>";
 
 export function platformName(platform = process.platform) {
   if (platform === "win32") return "windows";
@@ -75,6 +83,12 @@ export function extractClientSecretFromSource(source) {
   return match ? match[1].toLowerCase() : null;
 }
 
+function readExact(fd, buffer, position) {
+  if (readSync(fd, buffer, 0, buffer.length, position) !== buffer.length) {
+    throw new Error("short read");
+  }
+}
+
 /**
  * Minimal read-only ASAR entry reader. The official desktop package is the
  * user's own installed client; only its main-process text is inspected in
@@ -84,24 +98,53 @@ export function readAsarEntry(asarPath, entryName) {
   let fd;
   try {
     fd = openSync(asarPath, "r");
+    const fileSize = fstatSync(fd).size;
+    if (!Number.isSafeInteger(fileSize) || fileSize < 16) throw new Error("bad asar size");
     const prefix = Buffer.alloc(16);
-    readSync(fd, prefix, 0, 16, 0);
+    readExact(fd, prefix, 0);
     if (prefix.readUInt32LE(0) !== 4) throw new Error("bad pickle");
     const headerSize = prefix.readUInt32LE(4);
     const jsonLength = prefix.readUInt32LE(12);
+    if (
+      headerSize < 8 + jsonLength ||
+      jsonLength <= 0 ||
+      jsonLength > MAX_ASAR_HEADER_BYTES ||
+      16 + jsonLength > fileSize ||
+      8 + headerSize > fileSize
+    ) {
+      throw new Error("bad asar header bounds");
+    }
     const jsonBuffer = Buffer.alloc(jsonLength);
-    readSync(fd, jsonBuffer, 0, jsonLength, 16);
+    readExact(fd, jsonBuffer, 16);
     const header = JSON.parse(jsonBuffer.toString("utf8"));
     let node = header;
     for (const part of entryName.replace(/^\/+/, "").split("/").filter(Boolean)) {
-      node = node?.files?.[part];
-      if (!node) throw new Error("entry missing");
+      if (part === "." || part === ".." || !node?.files || typeof node.files !== "object" || !Object.hasOwn(node.files, part)) {
+        throw new Error("entry missing");
+      }
+      node = node.files[part];
+      if (!node || typeof node !== "object") throw new Error("entry missing");
     }
-    if (node.unpacked || typeof node.offset !== "string" || !Number.isFinite(Number(node.size))) {
+    if (
+      node.unpacked ||
+      node.link !== undefined ||
+      typeof node.size !== "number" ||
+      !Number.isSafeInteger(node.size) ||
+      node.size < 0 ||
+      node.size > MAX_ASAR_ENTRY_BYTES ||
+      typeof node.offset !== "string" ||
+      !/^\d+$/.test(node.offset)
+    ) {
       throw new Error("entry unavailable");
     }
-    const data = Buffer.alloc(Number(node.size));
-    readSync(fd, data, 0, data.length, 8 + headerSize + Number(node.offset));
+    const offset = Number(node.offset);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("entry unavailable");
+    const dataOffset = 8 + headerSize + offset;
+    if (dataOffset < 16 || dataOffset > fileSize || node.size > fileSize - dataOffset) {
+      throw new Error("entry out of bounds");
+    }
+    const data = Buffer.alloc(node.size);
+    if (node.size > 0) readExact(fd, data, dataOffset);
     return data;
   } catch {
     throw new CloudError("无法读取 Cherry Studio 官方客户端资源", { code: "CLIENT_SIGNER_UNAVAILABLE" });
@@ -124,7 +167,7 @@ export function extractClientSecretFromAsar(asarPath) {
     if (error instanceof CloudError) throw error;
     throw new CloudError("无法解析 Cherry Studio 客户端清单", { code: "CLIENT_SIGNER_UNAVAILABLE" });
   }
-  const main = String(packageJson.main || "out/main/main.js").replace(/^\.\//, "");
+  const main = String(packageJson?.main || "out/main/main.js").replace(/^\.\//, "");
   const source = readAsarEntry(asarPath, main).toString("utf8");
   const secret = extractClientSecretFromSource(source);
   if (!secret) {
@@ -159,7 +202,7 @@ export function officialAsarCandidates({ platform = process.platform, env = proc
   return [...new Set(candidates)];
 }
 
-export function portableExecutableCandidates({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
+export function portableExecutableCandidates({ platform = process.platform, home = os.homedir() } = {}) {
   if (platform !== "win32") return [];
   const directories = [
     home,
@@ -228,7 +271,7 @@ export function resolveClientSigner({ platform = process.platform, env = process
   if (configured) {
     const value = configured.trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(value)) {
-      throw new CloudError("CHERRY_STUDIO_CLIENT_SECRET 格式不正确", { code: "CLIENT_SIGNER_UNAVAILABLE" });
+      throw new CloudError("CHERRY_STUDIO_CLIENT_SECRET 格式不正确", { code: "CLIENT_SIGNER_INVALID" });
     }
     return { secret: value, source: "environment" };
   }
@@ -240,7 +283,7 @@ export function resolveClientSigner({ platform = process.platform, env = process
       // Try the next discovered official installation.
     }
   }
-  for (const exePath of portableExecutableCandidates({ platform, env, home })) {
+  for (const exePath of portableExecutableCandidates({ platform, home })) {
     try {
       return { secret: extractClientSecretFromPortable(exePath, { env }), source: "portable-client" };
     } catch {
@@ -258,11 +301,21 @@ function withTimeout(signal, timeoutMs) {
   return signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
+function isCancelled(signal, error) {
+  return Boolean(signal?.aborted) || error?.name === "AbortError";
+}
+
+function sendInvalidCallback(response) {
+  response
+    .writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", connection: "close" })
+    .end(INVALID_CALLBACK_HTML);
+}
+
 async function postClientSigned({ origin, pathname, bodyObject, clientSecret, fetchImpl, signal, timeoutMs = 30_000 }) {
   const apiOrigin = normalizeApiOrigin(origin);
   const body = JSON.stringify(bodyObject);
   const url = new URL(pathname, apiOrigin);
-  const response = await fetchImpl(url.href, {
+  return fetchImpl(url.href, {
     method: "POST",
     redirect: "error",
     headers: {
@@ -272,7 +325,6 @@ async function postClientSigned({ origin, pathname, bodyObject, clientSecret, fe
     body,
     signal: withTimeout(signal, timeoutMs),
   });
-  return response;
 }
 
 function validateAuthorizationUrl(value) {
@@ -282,13 +334,14 @@ function validateAuthorizationUrl(value) {
   } catch {
     throw new CloudError("Cherry Cloud 返回的登录地址无效", { code: "AUTHORIZATION_INVALID" });
   }
-  const host = url.hostname.toLowerCase();
-  const trusted =
-    host === "accounts.cherryai.com.cn" ||
-    host === "accounts.cherryai.com" ||
-    host.endsWith(".cherryai.com.cn") ||
-    host.endsWith(".cherryai.com");
-  if (url.protocol !== "https:" || url.username || url.password || !trusted) {
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !TRUSTED_AUTH_HOSTS.has(url.hostname.toLowerCase()) ||
+    url.pathname !== "/desktop/authorize"
+  ) {
     throw new CloudError("Cherry Cloud 返回了不可信的登录地址", { code: "AUTHORIZATION_INVALID" });
   }
   return url.href;
@@ -325,6 +378,7 @@ export async function startBrowserAuthorization({
 
   let expected = null;
   let handled = false;
+  let completed = false;
   let closed = false;
   let timer;
   let resolveHandoff;
@@ -333,8 +387,6 @@ export async function startBrowserAuthorization({
     resolveHandoff = resolve;
     rejectHandoff = reject;
   });
-  // If authorization creation fails before a consumer waits, this prevents an
-  // unhandled rejection; the real consumer still observes the rejection.
   handoff.catch(() => {});
 
   const server = createServer((request, response) => {
@@ -345,6 +397,14 @@ export async function startBrowserAuthorization({
       response.writeHead(400, { connection: "close" }).end();
       return;
     }
+    const bound = server.address();
+    const expectedHost = bound && typeof bound === "object" ? `${LOOPBACK_HOST}:${bound.port}` : null;
+    if (!expectedHost || String(request.headers.host || "").toLowerCase() !== expectedHost) {
+      response
+        .writeHead(400, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", connection: "close" })
+        .end("Bad request");
+      return;
+    }
     if (request.method !== "GET" || target.pathname !== CALLBACK_PATH) {
       response.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end("Not found");
       return;
@@ -353,15 +413,18 @@ export async function startBrowserAuthorization({
       response.writeHead(410, { "content-type": "text/plain; charset=utf-8" }).end("Already handled");
       return;
     }
-    handled = true;
     const callbackState = target.searchParams.get("state");
     const authorizationId = target.searchParams.get("authorization_id");
+    if (!expected || callbackState !== expected.state || authorizationId !== expected.authorizationId) {
+      // Unmatched requests must not consume the one-shot login callback.
+      sendInvalidCallback(response);
+      return;
+    }
+    handled = true;
     const handoffCode = target.searchParams.get("handoff_code");
     const failed = target.searchParams.get("error");
-    if (!expected || callbackState !== expected.state || authorizationId !== expected.authorizationId || failed || !handoffCode) {
-      response
-        .writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", connection: "close" })
-        .end("<!doctype html><meta charset=utf-8><p>Cherry Plus 登录未完成或回调无效，请回到 Magpie 重试。</p>");
+    if (failed || !handoffCode) {
+      sendInvalidCallback(response);
       rejectHandoff(
         new CloudError(
           failed ? "浏览器中的 Cherry Cloud 登录未获确认" : "Cherry Cloud 登录回调校验失败",
@@ -436,9 +499,9 @@ export async function startBrowserAuthorization({
       signal,
     });
     if (!response.ok) {
-      const code = response.headers.get("cherry-error-code") || "AUTHORIZATION_HTTP";
+      const code = responseErrorCode(response, "AUTHORIZATION_HTTP");
       await response.body?.cancel?.().catch(() => {});
-      throw new CloudError(`Cherry Cloud 没有开始浏览器授权（HTTP ${response.status}${code ? `, ${code}` : ""}）`, {
+      throw new CloudError(`Cherry Cloud 没有开始浏览器授权（HTTP ${response.status}, ${code}）`, {
         code,
         status: response.status,
       });
@@ -458,6 +521,7 @@ export async function startBrowserAuthorization({
     created.authorization_url = validateAuthorizationUrl(created.authorization_url);
   } catch (error) {
     close();
+    if (isCancelled(signal, error)) throw new CloudError("浏览器登录已取消", { code: "AUTHORIZATION_CANCELLED" });
     throw error instanceof CloudError
       ? error
       : new CloudError("无法连接 Cherry Cloud 开始浏览器登录", { code: "NETWORK" });
@@ -480,23 +544,24 @@ export async function startBrowserAuthorization({
     expiresAt,
     device,
     async complete(completeSignal) {
+      if (completed) {
+        throw new CloudError("浏览器登录流程已结束，不能重复调用", { code: "AUTHORIZATION_COMPLETED" });
+      }
+      completed = true;
+      let abortHandler;
       try {
-        if (completeSignal?.aborted) {
+        if (isCancelled(completeSignal)) {
           throw new CloudError("浏览器登录已取消", { code: "AUTHORIZATION_CANCELLED" });
         }
-        const wait = handoff;
-        const result = await (completeSignal && typeof AbortSignal.any === "function"
+        const result = await (completeSignal && typeof completeSignal.addEventListener === "function"
           ? Promise.race([
-              wait,
+              handoff,
               new Promise((_, reject) => {
-                completeSignal.addEventListener(
-                  "abort",
-                  () => reject(new CloudError("浏览器登录已取消", { code: "AUTHORIZATION_CANCELLED" })),
-                  { once: true }
-                );
+                abortHandler = () => reject(new CloudError("浏览器登录已取消", { code: "AUTHORIZATION_CANCELLED" }));
+                completeSignal.addEventListener("abort", abortHandler, { once: true });
               }),
             ])
-          : wait);
+          : handoff);
         const exchangePath = `/api/v1/desktop/authorizations/${encodeURIComponent(created.authorization_id)}/exchange`;
         const response = await postClientSigned({
           origin,
@@ -507,9 +572,9 @@ export async function startBrowserAuthorization({
           signal: completeSignal,
         });
         if (!response.ok) {
-          const code = response.headers.get("cherry-error-code") || "AUTHORIZATION_EXCHANGE_FAILED";
+          const code = responseErrorCode(response, "AUTHORIZATION_EXCHANGE_FAILED");
           await response.body?.cancel?.().catch(() => {});
-          throw new CloudError(`Cherry Cloud 没有完成登录兑换（HTTP ${response.status}${code ? `, ${code}` : ""}）`, {
+          throw new CloudError(`Cherry Cloud 没有完成登录兑换（HTTP ${response.status}, ${code}）`, {
             code,
             status: response.status,
             signIn: response.status === 400 || response.status === 401 ? "expired" : undefined,
@@ -518,7 +583,8 @@ export async function startBrowserAuthorization({
         let payload;
         try {
           payload = await response.json();
-        } catch {
+        } catch (error) {
+          if (isCancelled(completeSignal, error)) throw error;
           throw new CloudError("Cherry Cloud 的登录兑换回应不是有效 JSON", { code: "AUTHORIZATION_INVALID" });
         }
         const tokens = validateTokenSet(payload);
@@ -539,7 +605,13 @@ export async function startBrowserAuthorization({
           apiOrigin: origin,
           device,
         };
+      } catch (error) {
+        if (isCancelled(completeSignal, error)) {
+          throw new CloudError("浏览器登录已取消", { code: "AUTHORIZATION_CANCELLED" });
+        }
+        throw error;
       } finally {
+        if (abortHandler) completeSignal.removeEventListener("abort", abortHandler);
         close();
       }
     },

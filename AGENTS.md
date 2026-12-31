@@ -25,16 +25,16 @@ npm run check
   - `createDeviceSignatureHeaders` 固定 8 行无尾换行：`cherry-device-signature-v2`、大写法、pathname+search、秒时间戳、新 UUID、实际 body 字节 sha256 hex、Idempotency-Key 或空、machineCode。Ed25519 签 UTF-8 规范串，base64url。
   - `refreshProductSession`：POST `/api/v1/product-sessions/refresh`，无 Bearer，有设备签名；轮换 access/refresh。网络错误/5xx/`409 REQUEST_REPLAYED` 重新签名重试；错误无 token/响应体。实测 access 600s，`refreshLead=120000`。
   - `cloudRequest`：持续剥离入站 Authorization、Proxy-Authorization、x-api-key、Cookie、Origin、Referer、x-magpie-*、cherry-*、Idempotency-Key，再重建 Bearer/幂等键/签名。哈希与签名必须针对实际发送的同一份字节。推理 `timeoutMs:0`，流式不得设 30s 总超时。
-  - 导入凭证校验公私钥匹配与到期；`mirrorCredential` 仅用于导入模式回写原 `cherry-account.json`（原子替换）。浏览器独立会话不设 `credentialPath`、不读写官方凭证。显式凭证路径写错不可回退其他账号文件。
+  - 导入凭证校验公私钥匹配与到期；仅在 `CLIENT_SIGNER_UNAVAILABLE` 且显式设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 或 `CHERRY_PLUS_ALLOW_IMPORT=1`（`true`/`yes`）时才允许导入已有 `cherry-account.json`。`mirrorCredential` 原子回写原文件，写前及 rename 前核对 `refreshToken`/`devicePublicKey`/`accountId`，返回 `{ok,changed}` 或 `{ok:false,reason}`。浏览器独立会话不设 `credentialPath`、不读写官方凭证。显式凭证路径写错不可回退其他账号文件。
 - `src/browser-login.mjs`：
   - **不得把从官方客户端提取的客户端 HMAC secret 硬编码、提交、写日志或存入 auth**。运行时 `resolveClientSigner` 先读 `CHERRY_STUDIO_CLIENT_SECRET`（仅支持 64hex）；否则只读官方安装的 `resources/app.asar`，Windows 便携版用系统 `tar.exe -xf ... resources/app.asar` 在 cwd 临时目录展开后提取，finally 删除临时目录。临时文件不留在仓库。
   - `createClientHmacHeaders` 仅用于 `POST /api/v1/desktop/authorizations` 与 `/exchange`：6 行大写方法/path/query/`cherry-studio`/秒时间戳/精确 body 的 HMAC-SHA256 hex；头 X-Client-ID、X-Timestamp、X-Signature。不得用于设备推理/续期。
-  - 浏览器授权必须生成自己的新 Ed25519 设备密钥；随机 state、verifier、challenge=SHA256(ascii verifier) base64url；只监听 127.0.0.1 随机端口 `/cloud-auth/callback`；验证 state+authorization_id+handoff_code；授权 URL 仅官方 HTTPS 域；PKCE verifier 不放 URL。获取回调后 POST `/api/v1/desktop/authorizations/{id}/exchange`。超时/取消关闭监听。回调 HTML 不加载外部资源、不输出敏感信息。
+  - 浏览器授权必须生成自己的新 Ed25519 设备密钥；随机 state、verifier、challenge=SHA256(ascii verifier) base64url；只监听 127.0.0.1 随机端口 `/cloud-auth/callback`，校验 `Host` 为 `127.0.0.1:<port>` 与 state+authorization_id+handoff_code（不匹配不消耗流程）；`complete()` 单次消费；授权 URL 仅官方 `accounts.cherryai.com(.cn)/desktop/authorize`；PKCE verifier 不放 URL。超时/取消关闭监听。回调 HTML 不加载外部资源、不输出敏感信息。
   - 提取签名耗时实测约 12s；签名值只在一次 authorize 闭包内存里使用，不持久化。
 - `src/core.mjs`：
   - `createCherryPlusPlugin(deps)` 可注入 `fetchImpl/getMachineCode/resolveClientSigner/startBrowserAuthorization/now/env/home/credentialPath` 供测试。
   - 单一 oauth method 的 `authorize` 优先浏览器流程：返回 `{url,instructions,method:"auto",callback}`，callback 等 `started.complete()` 后返回 `{type:"success",refresh,access,expires,sessionId,sessionExpiresAt,apiOrigin,deviceId,devicePrivateKey,devicePublicKey,machineCode,vendorAccountId,accountId,displayName}`（多余字段由 Magpie 保存）。Magpie 剥离 type 保存为 oauth。
-  - 仅 `resolveClientSigner` 抛 `CLIENT_SIGNER_UNAVAILABLE` 时回退导入已有 `cherry-account.json`；导入先 refresh 换新令牌、先镜像再回传。不要在浏览器流程失败时无条件导入。
+  - 仅 `resolveClientSigner` 抛 `CLIENT_SIGNER_UNAVAILABLE` 且满足显式导入开关时回退导入已有 `cherry-account.json`；导入先 refresh 换新令牌、立即镜像再请求账号快照。不要在浏览器流程失败时无条件导入。
   - 账号标签：`alias = options.accountLabel || env.CHERRY_PLUS_ACCOUNT_NAME || friendlyNameFromAccount(snapshot)`，别名只在导入/登录时读取。实际桌面 Cloud 默认 display_name 是脱敏手机号；仓库测试禁止写真实昵称/号码。
   - `auth.refresh(auth)` 返回 `{access,refresh,expires,sessionId,sessionExpiresAt}`；仅 auth.credentialPath 存在时镜像文件；失败不得丢已轮换令牌。`auth.usage` 用 `fetchAccountSnapshot` + `usageFromAccount`。
   - `loader` 仅接受已保存 `type:"oauth"` 有 access/devicePrivateKey 的记录。`baseURL=<origin>/v1`，apiKey 可传当前 access，但自定义 fetch 会剥离再重签。只允许 POST `/v1/chat/completions`、`/v1/messages`，每次新 Idempotency-Key，传 AbortSignal，`timeoutMs:0`。

@@ -8,7 +8,8 @@ import {
   generateKeyPairSync,
   verify,
 } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { CherryPlusPlugin } from "../index.mjs";
@@ -335,7 +336,7 @@ test("credential mirror writes rotated tokens atomically and keeps device identi
     sessionId: "00000000-0000-4000-8000-000000000022",
     sessionExpiresAt: Date.now() + 172_800_000,
   };
-  assert.equal(api.mirrorCredential(file, { refresh: "old-refresh-token" }, updated), true);
+  assert.deepEqual(api.mirrorCredential(file, { refresh: "old-refresh-token" }, updated), { ok: true, changed: true });
   const next = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(next.session.refreshToken, "refresh-2");
   assert.equal(next.session.sessionId, updated.sessionId);
@@ -343,7 +344,23 @@ test("credential mirror writes rotated tokens atomically and keeps device identi
   assert.equal(next.devicePublicKey, id.publicKey);
   assert.equal(next.session.accountId, doc.session.accountId);
   // A second call with tokens already present is a no-op.
-  assert.equal(api.mirrorCredential(file, {}, updated), true);
+  assert.deepEqual(api.mirrorCredential(file, {}, updated), { ok: true, changed: false });
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), next);
+  // Stale refresh token or mismatched device/account identity must not overwrite.
+  assert.deepEqual(
+    api.mirrorCredential(file, { refresh: "old-refresh-token" }, { ...updated, refresh: "stale-refresh-token" }),
+    { ok: false, reason: "conflict" }
+  );
+  assert.deepEqual(
+    api.mirrorCredential(file, { refresh: "refresh-2", devicePublicKey: identity("other").publicKey }, updated),
+    { ok: false, reason: "conflict" }
+  );
+  assert.deepEqual(
+    api.mirrorCredential(file, { refresh: "refresh-2", vendorAccountId: "00000000-0000-4000-8000-999999999999" }, updated),
+    { ok: false, reason: "conflict" }
+  );
+  assert.deepEqual(api.mirrorCredential(path.join(dir, "missing.json"), {}, updated), { ok: false, reason: "missing-file" });
+  assert.deepEqual(api.mirrorCredential("", {}, updated), { ok: false, reason: "missing-path" });
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), next);
 });
 
@@ -628,6 +645,7 @@ test("plugin imports credentials, rotates/mirrors, lists models and signs infere
     getMachineCode: async () => id.machineCode,
     credentialPath,
     resolveClientSigner: noClientSigner,
+    env: { [api.IMPORT_OPT_IN_ENV]: "1" },
     now: () => 1_800_000_000_000,
   });
   const hooks = await factory({}, {});
@@ -715,6 +733,7 @@ test("import failure is actionable and does not claim the local gateway is requi
     credentialPath: path.join(os.tmpdir(), "definitely-missing-cherry-account.json"),
     getMachineCode: async () => identity().machineCode,
     resolveClientSigner: noClientSigner,
+    env: { [api.IMPORT_OPT_IN_ENV]: "1" },
     fetchImpl: async () => {
       throw new Error("must not be called without credentials");
     },
@@ -791,7 +810,7 @@ test("official client signer is read from synthetic source or environment withou
   assert.equal(resolved.secret, fake);
   assert.throws(
     () => api.resolveClientSigner({ platform: "linux", env: { [api.CLIENT_SECRET_ENV]: "not-hex" }, home: "/tmp" }),
-    (error) => error.code === "CLIENT_SIGNER_UNAVAILABLE"
+    (error) => error.code === "CLIENT_SIGNER_INVALID"
   );
 });
 
@@ -902,45 +921,31 @@ test("browser authorization owns a fresh device key, PKCE handoff, loopback call
   assert.equal(result.device.publicKey, started.device.publicKey);
 });
 
-test("browser callback rejects a mismatched state and closes without exchanging", async () => {
+test("browser callback ignores a mismatched state and still accepts the real callback", async () => {
   const fake = "cd".repeat(32);
   const authorizationId = "00000000-0000-4000-8000-0000000000bb";
-  let calls = 0;
-  let callbackPort;
-  const fetchImpl = async (url, init) => {
-    calls += 1;
-    const target = new URL(String(url));
-    if (target.pathname === "/api/v1/desktop/authorizations") {
-      callbackPort = JSON.parse(Buffer.from(init.body).toString("utf8")).callback_port;
-      return json(
-        {
-          authorization_id: authorizationId,
-          authorization_url: "https://accounts.cherryai.com.cn/desktop/authorize?authorization_id=x",
-          expires_at: new Date(Date.now() + 120_000).toISOString(),
-        },
-        { status: 201 }
-      );
-    }
-    throw new Error("exchange must not run for an invalid callback");
-  };
+  const mock = makeBrowserAuthFetch({
+    authorizationId,
+    onExchange: (created, exchange) => {
+      assert.equal(exchange.state, created.state);
+      assert.equal(exchange.handoff_code, "one-time-handoff");
+      return json({ token_set: tokenSet(5), account: { device: { id: "00000000-0000-4000-8000-000000000099" } } });
+    },
+  });
   const started = await api.startBrowserAuthorization({
     apiOrigin: ORIGIN,
     clientSecret: fake,
     machineCode: identity().machineCode,
     platform: "win32",
-    fetchImpl,
+    fetchImpl: mock.fetchImpl,
   });
   const completion = started.complete();
-  const rejected = assert.rejects(() => completion, (error) => error.code === "AUTHORIZATION_INVALID");
-  const callback = new URL(`http://127.0.0.1:${callbackPort}/cloud-auth/callback`);
-  callback.searchParams.set("authorization_id", authorizationId);
-  callback.searchParams.set("state", "wrong-state");
-  callback.searchParams.set("handoff_code", "attacker-code");
-  const callbackResponse = await fetch(callback);
-  assert.equal(callbackResponse.status, 400);
-  await callbackResponse.text();
-  await rejected;
-  assert.equal(calls, 1);
+  const port = mock.state.createdBody.callback_port;
+  assert.equal(await sendCallbackRequest({ port, authorizationId, state: "wrong-state", handoffCode: "attacker-code" }), 400);
+  assert.equal(await sendCallbackRequest({ port, authorizationId, state: mock.state.createdBody.state }), 200);
+  const result = await completion;
+  assert.equal(result.updates.access, "access-5");
+  assert.equal(result.deviceId, "00000000-0000-4000-8000-000000000099");
 });
 
 test("plugin browser authorize returns the host URL and saves its own session with the chosen label", async () => {
@@ -1146,4 +1151,427 @@ test("loader returns the second 401 instead of retrying indefinitely", async () 
   const second = await loader.fetch(`${ORIGIN}/v1/chat/completions`, { method: "POST", body: "{}" });
   assert.equal(second.status, 401);
   assert.equal(calls, 1);
+});
+
+function withTempDir(prefix, fn) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    const result = fn(dir);
+    return result && typeof result.finally === "function" ? result.finally(cleanup) : (cleanup(), result);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+function makeAsarArchive(files, payload = Buffer.alloc(0), { headerSize, jsonLength } = {}) {
+  const header = Buffer.from(JSON.stringify({ files }), "utf8");
+  const prefix = Buffer.alloc(16);
+  prefix.writeUInt32LE(4, 0);
+  prefix.writeUInt32LE(headerSize ?? 8 + header.length, 4);
+  prefix.writeUInt32LE(jsonLength ?? header.length, 12);
+  return Buffer.concat([prefix, header, payload]);
+}
+
+function makeBrowserAuthFetch({ authorizationId, onExchange, authUrl = "https://accounts.cherryai.com.cn/desktop/authorize?authorization_id=x" }) {
+  const state = {};
+  const fetchImpl = async (url, init) => {
+    const target = new URL(String(url));
+    if (target.pathname === "/api/v1/desktop/authorizations") {
+      state.createdBody = JSON.parse(Buffer.from(init.body).toString("utf8"));
+      return json(
+        { authorization_id: authorizationId, authorization_url: authUrl, expires_at: new Date(Date.now() + 120_000).toISOString() },
+        { status: 201 }
+      );
+    }
+    if (target.pathname === `/api/v1/desktop/authorizations/${authorizationId}/exchange`) {
+      return onExchange(state.createdBody, JSON.parse(Buffer.from(init.body).toString("utf8")));
+    }
+    throw new Error(`unexpected browser-login URL ${target.pathname}`);
+  };
+  return { fetchImpl, state };
+}
+
+function sendCallbackRequest({ port, authorizationId, state, handoffCode = "one-time-handoff", host = `127.0.0.1:${port}` }) {
+  const query = new URLSearchParams({ authorization_id: authorizationId, state, handoff_code: handoffCode });
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port, path: `/cloud-auth/callback?${query}`, method: "GET", headers: { host } },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      }
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("refresh retries truncated 200 JSON within the replay window", async () => {
+  const id = identity();
+  const auth = { ...oauthRecord(id, "access-1", "refresh-1"), sessionExpiresAt: Date.now() + 100_000 };
+  let calls = 0;
+  const result = await api.refreshProductSession(auth, {
+    sleep: async () => {},
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) return new Response('{"token_set":', { status: 200, headers: { "content-type": "application/json" } });
+      return json({ token_set: tokenSet(9) });
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.access, "access-9");
+});
+
+test("refresh does not mark exhausted 409 replay as expired", async () => {
+  const id = identity();
+  const auth = { ...oauthRecord(id, "access-1", "refresh-1"), sessionExpiresAt: Date.now() + 100_000 };
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      api.refreshProductSession(auth, {
+        attempts: 3,
+        sleep: async () => {},
+        fetchImpl: async () => {
+          calls += 1;
+          return new Response("", { status: 409, headers: { "Cherry-Error-Code": "REQUEST_REPLAYED" } });
+        },
+      }),
+    (error) => error.code === "REQUEST_REPLAYED" && error.signIn === undefined
+  );
+  assert.equal(calls, 3);
+});
+
+test("refresh preserves fallback error code on blank cherry-error-code header", async () => {
+  const id = identity();
+  const auth = { ...oauthRecord(id, "access-1", "refresh-1"), sessionExpiresAt: Date.now() + 100_000 };
+  await assert.rejects(
+    () =>
+      api.refreshProductSession(auth, {
+        fetchImpl: async () => new Response("", { status: 401, headers: { "cherry-error-code": "   " } }),
+      }),
+    (error) => error.code === "REFRESH_REJECTED" && error.signIn === "expired"
+  );
+});
+
+test("validateTokenSet enforces expires_in upper bound", () => {
+  assert.equal(api.validateTokenSet({ token_set: tokenSet(11) }).access_token, "access-11");
+  assert.throws(
+    () => api.validateTokenSet({ token_set: tokenSet(11, { expires_in: 31 * 24 * 3600 }) }),
+    (error) => error.code === "REFRESH_INVALID"
+  );
+});
+
+test("sanitizeErrorCode preserves blanks and rejects untrusted codes", () => {
+  assert.equal(api.sanitizeErrorCode("SESSION_EXPIRED"), "SESSION_EXPIRED");
+  assert.equal(api.sanitizeErrorCode("  REQUEST_REPLAYED  "), "REQUEST_REPLAYED");
+  assert.equal(api.sanitizeErrorCode("bad code <script>"), "UPSTREAM_ERROR");
+  assert.equal(api.sanitizeErrorCode(""), undefined);
+  assert.equal(api.sanitizeErrorCode("   "), undefined);
+  assert.equal(api.sanitizeErrorCode(null), undefined);
+});
+
+test("cloudRequest strips sensitive headers and rejects credentialed URLs", async () => {
+  const id = identity();
+  const auth = oauthRecord(id, "access-1", "refresh-1");
+  let seenHeaders;
+  await api.cloudRequest(auth, "/v1/chat/completions", {
+    method: "POST",
+    body: "{}",
+    headers: {
+      "x-forwarded-for": "1.2.3.4",
+      "x-refresh-token": "leak",
+      traceparent: "00-abc",
+      "x-opencode-session": "leak",
+      "x-http-method-override": "DELETE",
+      "x-stainless-client": "keep-me",
+    },
+    fetchImpl: async (_url, init) => {
+      seenHeaders = new Headers(init.headers);
+      return json({ ok: true });
+    },
+  });
+  for (const name of ["x-forwarded-for", "x-refresh-token", "traceparent", "x-opencode-session", "x-http-method-override"]) {
+    assert.equal(seenHeaders.get(name), null, name);
+  }
+  assert.equal(seenHeaders.get("x-stainless-client"), "keep-me");
+  await assert.rejects(
+    () => api.cloudRequest(auth, "https://user:pass@cloud.cherryai.com.cn/v1/chat/completions", { method: "POST", body: "{}" }),
+    (error) => error.code === "INVALID_URL"
+  );
+});
+
+test("browser authorization rejects untrusted auth URLs and sanitizes upstream error codes", async () => {
+  const fake = "ab".repeat(32);
+  const machineCode = identity().machineCode;
+  for (const authUrl of [
+    "https://evil.cherryai.com.cn/desktop/authorize?x=1",
+    "https://accounts.cherryai.com.cn/other/path",
+    "https://accounts.cherryai.com.evil.example/desktop/authorize",
+    "http://accounts.cherryai.com.cn/desktop/authorize",
+  ]) {
+    const { fetchImpl } = makeBrowserAuthFetch({ authorizationId: "00000000-0000-4000-8000-0000000000dd", authUrl });
+    await assert.rejects(
+      () => api.startBrowserAuthorization({ apiOrigin: ORIGIN, clientSecret: fake, machineCode, platform: "win32", fetchImpl }),
+      (error) => error.code === "AUTHORIZATION_INVALID"
+    );
+  }
+  await assert.rejects(
+    () =>
+      api.startBrowserAuthorization({
+        apiOrigin: ORIGIN,
+        clientSecret: fake,
+        machineCode,
+        platform: "win32",
+        fetchImpl: async () => new Response("", { status: 403, headers: { "cherry-error-code": "bad code <script>" } }),
+      }),
+    (error) => error.code === "UPSTREAM_ERROR" && error.status === 403 && !/<script>|bad code/.test(error.message)
+  );
+});
+
+test("browser callback rejects foreign Host without consuming the login", async () => {
+  const fake = "cd".repeat(32);
+  const authorizationId = "00000000-0000-4000-8000-0000000000ee";
+  const mock = makeBrowserAuthFetch({
+    authorizationId,
+    onExchange: () => json({ token_set: tokenSet(6), account: { device: { id: "00000000-0000-4000-8000-000000000099" } } }),
+  });
+  const started = await api.startBrowserAuthorization({ apiOrigin: ORIGIN, clientSecret: fake, machineCode: identity().machineCode, platform: "win32", fetchImpl: mock.fetchImpl });
+  const done = started.complete();
+  const port = mock.state.createdBody.callback_port;
+  assert.equal(await sendCallbackRequest({ port, authorizationId, state: mock.state.createdBody.state, host: "evil.example" }), 400);
+  assert.equal(await sendCallbackRequest({ port, authorizationId, state: mock.state.createdBody.state }), 200);
+  assert.equal((await done).updates.access, "access-6");
+});
+
+test("browser authorization complete() is single-use and maps exchange AbortError", async () => {
+  const fake = "ef".repeat(32);
+  const authorizationId = "00000000-0000-4000-8000-000000000123";
+  const mock = makeBrowserAuthFetch({
+    authorizationId,
+    onExchange: () => {
+      const error = new Error("aborted");
+      error.name = "AbortError";
+      throw error;
+    },
+  });
+  const started = await api.startBrowserAuthorization({ apiOrigin: ORIGIN, clientSecret: fake, machineCode: identity().machineCode, platform: "win32", fetchImpl: mock.fetchImpl });
+  const done = started.complete();
+  done.catch(() => {});
+  await assert.rejects(() => started.complete(), (error) => error.code === "AUTHORIZATION_COMPLETED");
+  assert.equal(await sendCallbackRequest({ port: mock.state.createdBody.callback_port, authorizationId, state: mock.state.createdBody.state }), 200);
+  await assert.rejects(done, (error) => error.code === "AUTHORIZATION_CANCELLED");
+});
+
+test("plugin cleans up caller abort listener after browser callback completes", async () => {
+  const id = identity();
+  let removed = 0;
+  let added;
+  const fakeSignal = {
+    aborted: false,
+    addEventListener(type, fn) {
+      if (type === "abort") added = fn;
+    },
+    removeEventListener(type, fn) {
+      if (type === "abort" && fn === added) removed += 1;
+    },
+  };
+  const hooks = await api.createCherryPlusPlugin({
+    getMachineCode: async () => id.machineCode,
+    resolveClientSigner: () => ({ secret: "ab".repeat(32), source: "synthetic-test" }),
+    startBrowserAuthorization: async () => ({
+      url: "https://accounts.cherryai.com.cn/desktop/authorize?authorization_id=cleanup",
+      async complete() {
+        return {
+          updates: { access: "a", refresh: "r", expires: Date.now() + 60_000, sessionId: "s", sessionExpiresAt: Date.now() + 120_000 },
+          deviceId: "d",
+          accountSnapshot: SAMPLE_ACCOUNT,
+          apiOrigin: ORIGIN,
+          device: { privateKey: id.privateKey, publicKey: id.publicKey },
+        };
+      },
+      cancel() {},
+    }),
+  })({}, {});
+  const authz = await hooks.auth.methods[0].authorize(undefined, { signal: fakeSignal });
+  assert.equal(typeof added, "function");
+  assert.equal((await authz.callback(undefined, {})).type, "success");
+  assert.equal(removed, 1);
+});
+
+test("ASAR reader enforces bounds, strict metadata types and own-property traversal", () => {
+  withTempDir("cherry-plus-asar-", (dir) => {
+    const payload = Buffer.from("console.log('ok')", "utf8");
+    const good = path.join(dir, "good.asar");
+    writeFileSync(good, makeAsarArchive({ "main.js": { size: payload.length, offset: "0" } }, payload));
+    assert.equal(api.readAsarEntry(good, "main.js").toString("utf8"), payload.toString("utf8"));
+
+    const invalidCases = [
+      [{ "main.js": { size: payload.length, offset: "0" } }, "main.js", { headerSize: 8, jsonLength: 0xffffffff }],
+      [{ "main.js": { size: 1e12, offset: "0" } }, "main.js"],
+      [{ "main.js": { size: payload.length, offset: "0" } }, "main.js", { headerSize: 8 }],
+      [{ "main.js": { size: 4, offset: "0" } }, "constructor"],
+      [{ "main.js": { size: 4, offset: "0" } }, "__proto__"],
+      [{ "main.js": { size: 4, offset: "0" } }, "../main.js"],
+      [{ "main.js": { size: "4", offset: "0" } }, "main.js"],
+      [{ "main.js": { size: null, offset: "0" } }, "main.js"],
+      [{ "main.js": { size: 4, offset: "" } }, "main.js"],
+      [{ "main.js": { size: 4, offset: "0x0" } }, "main.js"],
+      [{ "main.js": { size: 4, offset: "0", link: "other.js" } }, "main.js"],
+    ];
+    invalidCases.forEach(([files, entryName, opts], index) => {
+      const file = path.join(dir, `invalid-${index}.asar`);
+      writeFileSync(file, makeAsarArchive(files, payload, opts));
+      assert.throws(() => api.readAsarEntry(file, entryName), (error) => error.code === "CLIENT_SIGNER_UNAVAILABLE", `case ${index}`);
+    });
+  });
+});
+
+test("browser authorize only falls back to import on CLIENT_SIGNER_UNAVAILABLE with explicit opt-in", async () => {
+  await withTempDir("cherry-plus-optin-", async (dir) => {
+    mkdirSync(path.join(dir, "Credentials"), { recursive: true });
+    const credentialPath = path.join(dir, "Credentials", "cherry-account.json");
+    const id = identity();
+    writeFileSync(credentialPath, JSON.stringify(credentialDocument(id)));
+    let fetches = 0;
+    const fetchImpl = async (url) => {
+      fetches += 1;
+      const target = new URL(String(url));
+      if (target.pathname === "/api/v1/product-sessions/refresh") return json({ token_set: tokenSet(8) });
+      if (target.pathname === "/api/v1/account") return json(SAMPLE_ACCOUNT);
+      throw new Error(`unexpected URL ${target.pathname}`);
+    };
+
+    for (const error of [new TypeError("bug"), new api.CloudError("bad", { code: "CLIENT_SIGNER_INVALID" })]) {
+      const result = await (
+        await api.createCherryPlusPlugin({ credentialPath, fetchImpl, getMachineCode: async () => id.machineCode, resolveClientSigner: () => { throw error; } })({}, {})
+      ).auth.methods[0].authorize(undefined, {});
+      assert.equal(result.type, "failed");
+    }
+    assert.equal(fetches, 0);
+
+    const optOut = await (
+      await api.createCherryPlusPlugin({ credentialPath, fetchImpl, getMachineCode: async () => id.machineCode, resolveClientSigner: noClientSigner })({}, {})
+    ).auth.methods[0].authorize(undefined, {});
+    assert.equal(optOut.type, "failed");
+    assert.match(optOut.error, /CHERRY_PLUS_ALLOW_IMPORT=1/);
+    assert.equal(fetches, 0);
+
+    const explicit = await (
+      await api.createCherryPlusPlugin({ fetchImpl, getMachineCode: async () => id.machineCode, resolveClientSigner: noClientSigner, env: { [api.CREDENTIAL_ENV]: credentialPath }, now: () => 1_800_000_000_000 })({}, {})
+    ).auth.methods[0].authorize(undefined, {});
+    assert.match(explicit.instructions, /已导入/);
+    assert.equal(JSON.parse(readFileSync(credentialPath, "utf8")).session.refreshToken, "refresh-8");
+
+    for (const [value, shouldImport] of [["1", true], ["true", true], ["yes", true], ["0", false], ["false", false]]) {
+      writeFileSync(credentialPath, JSON.stringify(credentialDocument(id)));
+      fetches = 0;
+      const result = await (
+        await api.createCherryPlusPlugin({ fetchImpl, getMachineCode: async () => id.machineCode, resolveClientSigner: noClientSigner, env: { [api.USER_DATA_ENV]: dir, [api.IMPORT_OPT_IN_ENV]: value }, now: () => 1_800_000_000_000 })({}, {})
+      ).auth.methods[0].authorize(undefined, {});
+      assert.equal(result.type === "failed", !shouldImport, `value ${value}`);
+      assert.equal(fetches === 0, !shouldImport, `value ${value}`);
+    }
+  });
+});
+
+test("import mirrors rotated token before account fetch and reports conflicts without overwriting", async () => {
+  await withTempDir("cherry-plus-mirror-order-", async (dir) => {
+    const credentialPath = path.join(dir, "cherry-account.json");
+    const id = identity();
+    writeFileSync(credentialPath, JSON.stringify(credentialDocument(id)));
+    let tokenDuringAccountFetch = null;
+    const ordered = await (
+      await api.createCherryPlusPlugin({
+        fetchImpl: async (url) => {
+          const target = new URL(String(url));
+          if (target.pathname === "/api/v1/product-sessions/refresh") return json({ token_set: tokenSet(12) });
+          if (target.pathname === "/api/v1/account") {
+            tokenDuringAccountFetch = JSON.parse(readFileSync(credentialPath, "utf8")).session.refreshToken;
+            return json(SAMPLE_ACCOUNT);
+          }
+          throw new Error(`unexpected URL ${target.pathname}`);
+        },
+        getMachineCode: async () => id.machineCode,
+        resolveClientSigner: noClientSigner,
+        env: { [api.CREDENTIAL_ENV]: credentialPath },
+        now: () => 1_800_000_000_000,
+      })({}, {})
+    ).auth.methods[0].authorize(undefined, {});
+    assert.match(ordered.instructions, /已导入/);
+    assert.equal(tokenDuringAccountFetch, "refresh-12");
+
+    writeFileSync(credentialPath, JSON.stringify(credentialDocument(id)));
+    const conflicted = await (
+      await api.createCherryPlusPlugin({
+        fetchImpl: async (url) => {
+          const target = new URL(String(url));
+          if (target.pathname === "/api/v1/product-sessions/refresh") {
+            writeFileSync(credentialPath, JSON.stringify(credentialDocument(id, { refreshToken: "newer-refresh-token" })));
+            return json({ token_set: tokenSet(4) });
+          }
+          if (target.pathname === "/api/v1/account") return json(SAMPLE_ACCOUNT);
+          throw new Error(`unexpected URL ${target.pathname}`);
+        },
+        getMachineCode: async () => id.machineCode,
+        credentialPath,
+        resolveClientSigner: noClientSigner,
+        env: { [api.IMPORT_OPT_IN_ENV]: "1" },
+        now: () => 1_800_000_000_000,
+      })({}, {})
+    ).auth.methods[0].authorize(undefined, {});
+    assert.match(conflicted.instructions, /回写 cherry-account\.json 失败（conflict）/);
+    assert.equal(JSON.parse(readFileSync(credentialPath, "utf8")).session.refreshToken, "newer-refresh-token");
+  });
+});
+
+test("loader accepts Request objects and replaces Request headers when init.headers is set", async () => {
+  const id = identity();
+  const auth = oauthRecord(id, "access-1", "refresh-1");
+  const seen = [];
+  const hooks = await api.createCherryPlusPlugin({
+    fetchImpl: async (_url, init) => {
+      seen.push({ init, headers: new Headers(init.headers) });
+      return json({ ok: true });
+    },
+    getMachineCode: async () => id.machineCode,
+    resolveClientSigner: noClientSigner,
+  })({}, {});
+  const loader = await hooks.auth.loader(async () => auth);
+
+  const req = new Request(`${ORIGIN}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Authorization: "Bearer inbound", "x-magpie-account": "private" },
+    body: '{"model":"deepseek-v4.1-flash"}',
+  });
+  assert.equal((await loader.fetch(req)).status, 200);
+  assert.equal(seen[0].headers.get("authorization"), "Bearer access-1");
+  assert.equal(seen[0].headers.get("x-magpie-account"), null);
+  assert.equal(Buffer.from(seen[0].init.body).toString("utf8"), '{"model":"deepseek-v4.1-flash"}');
+
+  await loader.fetch(new Request(`${ORIGIN}/v1/chat/completions`, { method: "POST", headers: { "x-from-request": "old" }, body: "{}" }), {
+    headers: { "x-from-init": "new" },
+  });
+  assert.equal(seen[1].headers.get("x-from-request"), null);
+  assert.equal(seen[1].headers.get("x-from-init"), "new");
+
+  await loader.fetch(new Request(`${ORIGIN}/v1/chat/completions`, { method: "POST", headers: { "x-from-request": "old" }, body: "{}" }), {
+    headers: {},
+  });
+  assert.equal(seen[2].headers.get("x-from-request"), null);
+});
+
+test("catalog projection keeps hostile model ids as own data properties", () => {
+  const catalog = [
+    { id: "__proto__", display_name: "Proto", endpoint_type: "openai-chat-completions", capabilities: [], standalone: true },
+    { id: "constructor", display_name: "Ctor", endpoint_type: "openai-chat-completions", capabilities: [], standalone: true },
+  ];
+  const models = api.buildModelsFromCatalog(catalog, { entitlements: [], quota_pools: [] }, { apiOrigin: ORIGIN });
+  assert.equal(Object.getPrototypeOf(models), Object.prototype);
+  assert.equal(Object.hasOwn(models, "__proto__"), true);
+  assert.equal(models["__proto__"].api.id, "__proto__");
+  assert.equal(Object.hasOwn(models, "constructor"), true);
+  assert.equal(models.constructor.api.id, "constructor");
+  assert.equal({}.polluted, undefined);
 });

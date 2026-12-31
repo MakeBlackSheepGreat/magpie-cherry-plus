@@ -5,10 +5,12 @@ import {
   CATALOG_PATH,
   CREDENTIAL_ENV,
   DEFAULT_API_ORIGIN,
+  IMPORT_OPT_IN_ENV,
   PROVIDER_ID,
   CloudError,
   cloudRequest,
   createIdempotencyKey,
+  explicitCredentialPath,
   fetchAccountSnapshot,
   fetchModelCatalog,
   findCredentialFile,
@@ -22,6 +24,8 @@ import {
 export { PROVIDER_ID };
 
 const RAW_PREFIX = /^cherryai-subscription:+/i;
+const SIGNER_REQUIRED_MESSAGE =
+  "独立浏览器登录需要官方 Cherry Studio 客户端自带的登录签名：请安装官方桌面版一次，或用 CHERRY_STUDIO_APP_ASAR / CHERRY_STUDIO_CLIENT_SECRET 指定其资源。";
 
 /**
  * Public metadata observed for the Cherry Plus catalog. The live catalog
@@ -101,6 +105,24 @@ function positiveInt(value) {
 
 function isUsableOAuthAuth(auth) {
   return auth?.type === "oauth" && typeof auth.access === "string" && typeof auth.devicePrivateKey === "string";
+}
+
+function importAllowed(env) {
+  if (explicitCredentialPath(env)) return true;
+  const value = env[IMPORT_OPT_IN_ENV];
+  return typeof value === "string" && /^(1|true|yes)$/i.test(value.trim());
+}
+
+function mirrorSafely(filePath, auth, updates) {
+  try {
+    const result = mirrorCredential(filePath, auth, updates);
+    if (!result.ok) {
+      return `回写 cherry-account.json 失败（${result.reason}），Cherry Studio 可能需要重新登录`;
+    }
+    return "";
+  } catch {
+    return "回写 cherry-account.json 失败，Cherry Studio 可能需要重新登录";
+  }
 }
 
 async function requestBodyBytes(body) {
@@ -199,7 +221,7 @@ export function buildModelsFromCatalog(catalog, account, { apiOrigin = DEFAULT_A
   for (const model of Array.isArray(catalog) ? catalog : []) {
     if (!model || typeof model.id !== "string" || !model.id || !usable(model)) continue;
     const bareId = model.id.replace(RAW_PREFIX, "");
-    const known = KNOWN_MODELS[bareId];
+    const known = Object.hasOwn(KNOWN_MODELS, bareId) ? KNOWN_MODELS[bareId] : undefined;
     const baseKey = modelKeyFromRawId(model.id);
     let key = baseKey;
     let suffix = 2;
@@ -230,7 +252,7 @@ export function buildModelsFromCatalog(catalog, account, { apiOrigin = DEFAULT_A
     const isFree = model.provider === "amd" || model.standalone === true || (ids.free.has(model.id) && !ids.paid.has(model.id));
     if (isFree) shape.free = true;
     shape.status = "active";
-    result[key] = shape;
+    Object.defineProperty(result, key, { value: shape, enumerable: true, writable: true, configurable: true });
   }
   return result;
 }
@@ -360,85 +382,74 @@ export function createCherryPlusPlugin(deps = {}) {
 
     const refreshAndMirror = async (auth) => {
       const updates = await refreshProductSession(auth, refreshOptions);
-      const next = { ...auth, ...updates };
-      if (auth.credentialPath) {
-        try {
-          mirrorCredential(auth.credentialPath, auth, updates);
-        } catch {
-          // The Magpie copy is authoritative; mirroring is crash-recovery aid.
-        }
-      }
-      return next;
+      if (auth.credentialPath) mirrorSafely(auth.credentialPath, auth, updates);
+      return { ...auth, ...updates };
     };
 
     const authorizeByImport = async ({ signal } = {}) => {
       try {
-                const credentialPath =
-                  deps.credentialPath ?? findCredentialFile({ env });
-                if (!credentialPath) {
-                  return {
-                    type: "failed",
-                    error:
-                      "没有找到 Cherry Studio 登录凭证。首次迁移请在 Cherry Studio 登录一次，或设置 " +
-                      CREDENTIAL_ENV +
-                      " 指向 cherry-account.json；导入完成后运行插件不再需要 Cherry Studio。",
-                  };
-                }
-                const credential = readCredential(credentialPath);
-                const machineCode = await getMachine();
-                if (!/^[A-Za-z0-9_-]{43}$/.test(machineCode)) {
-                  throw new CloudError("无法生成 Cherry Cloud 设备机器码", { code: "MACHINE_ID_UNAVAILABLE" });
-                }
-                const baseAuth = {
-                  refresh: credential.session.refreshToken,
-                  sessionId: credential.session.sessionId,
-                  apiOrigin: credential.session.apiOrigin,
-                  deviceId: credential.session.deviceId,
-                  devicePrivateKey: credential.devicePrivateKey,
-                  machineCode,
-                };
-                // Exchange the imported rotating refresh token once. Persist
-                // the rotated result to the original credential file before
-                // returning, so a failure to save in Magpie is recoverable.
-                const updates = await refreshProductSession(baseAuth, { ...refreshOptions, signal });
-                const activeAuth = { ...baseAuth, ...updates };
-                let account = null;
-                try {
-                  account = await fetchAccountSnapshot(activeAuth, { fetchImpl, signal });
-                } catch {
-                  // The credential file still has a usable label; the account
-                  // hook will retry on its next invocation.
-                }
-                const label = alias || friendlyNameFromAccount(account, credential.session.displayName);
-                try {
-                  mirrorCredential(credentialPath, { ...credential, ...baseAuth }, updates);
-                } catch {
-                  // Magpie's saved copy below is authoritative.
-                }
-                return {
-                  url: "",
-                  instructions: `已导入 ${label} 的 Cherry Cloud 会话；后续调用不再需要 Cherry Studio 运行`,
-                  method: "auto",
-                  async callback() {
-                    return {
-                      type: "success",
-                      refresh: updates.refresh,
-                      access: updates.access,
-                      expires: updates.expires,
-                      sessionId: updates.sessionId,
-                      sessionExpiresAt: updates.sessionExpiresAt,
-                      apiOrigin: credential.session.apiOrigin,
-                      deviceId: credential.session.deviceId,
-                      devicePrivateKey: credential.devicePrivateKey,
-                      devicePublicKey: credential.devicePublicKey,
-                      machineCode,
-                      vendorAccountId: credential.session.accountId,
-                      accountId: label,
-                      displayName: label,
-                      credentialPath,
-                    };
-                  },
-                };
+        const credentialPath =
+          deps.credentialPath ?? findCredentialFile({ env, platform, home: deps.home ?? os.homedir() });
+        if (!credentialPath) {
+          return {
+            type: "failed",
+            error:
+              "没有找到 Cherry Studio 登录凭证。首次迁移请在 Cherry Studio 登录一次，或设置 " +
+              CREDENTIAL_ENV +
+              " 指向 cherry-account.json；导入完成后运行插件不再需要 Cherry Studio。",
+          };
+        }
+        const credential = readCredential(credentialPath);
+        const machineCode = await getMachine();
+        if (!/^[A-Za-z0-9_-]{43}$/.test(machineCode)) {
+          throw new CloudError("无法生成 Cherry Cloud 设备机器码", { code: "MACHINE_ID_UNAVAILABLE" });
+        }
+        const baseAuth = {
+          refresh: credential.session.refreshToken,
+          sessionId: credential.session.sessionId,
+          apiOrigin: credential.session.apiOrigin,
+          deviceId: credential.session.deviceId,
+          devicePrivateKey: credential.devicePrivateKey,
+          devicePublicKey: credential.devicePublicKey,
+          vendorAccountId: credential.session.accountId,
+          machineCode,
+        };
+        // Persist the rotated token before any further network call so a
+        // later failure or exit does not strand the consumed refresh token.
+        const updates = await refreshProductSession(baseAuth, { ...refreshOptions, signal });
+        const mirrorWarning = mirrorSafely(credentialPath, baseAuth, updates);
+        let account = null;
+        try {
+          account = await fetchAccountSnapshot({ ...baseAuth, ...updates }, { fetchImpl, signal });
+        } catch {
+          // The credential file still has a usable label; the account hook
+          // will retry on its next invocation.
+        }
+        const label = alias || friendlyNameFromAccount(account, credential.session.displayName);
+        return {
+          url: "",
+          instructions: `已导入 ${label} 的 Cherry Cloud 会话；后续调用不再需要 Cherry Studio 运行${mirrorWarning ? `；但${mirrorWarning}` : ""}`,
+          method: "auto",
+          async callback() {
+            return {
+              type: "success",
+              refresh: updates.refresh,
+              access: updates.access,
+              expires: updates.expires,
+              sessionId: updates.sessionId,
+              sessionExpiresAt: updates.sessionExpiresAt,
+              apiOrigin: credential.session.apiOrigin,
+              deviceId: credential.session.deviceId,
+              devicePrivateKey: credential.devicePrivateKey,
+              devicePublicKey: credential.devicePublicKey,
+              machineCode,
+              vendorAccountId: credential.session.accountId,
+              accountId: label,
+              displayName: label,
+              credentialPath,
+            };
+          },
+        };
       } catch (error) {
         return { type: "failed", error: importErrorMessage(error).slice(0, 500) };
       }
@@ -453,15 +464,22 @@ export function createCherryPlusPlugin(deps = {}) {
           home: deps.home ?? os.homedir(),
         });
       } catch (error) {
-        // If the official desktop signer cannot be located, an already logged-in
-        // Cherry Studio session is still a useful one-time migration path.
+        if (!(error instanceof CloudError) || error.code !== "CLIENT_SIGNER_UNAVAILABLE") {
+          return { type: "failed", error: browserLoginErrorMessage(error).slice(0, 500) };
+        }
+        if (!importAllowed(env)) {
+          return {
+            type: "failed",
+            error:
+              `${SIGNER_REQUIRED_MESSAGE}如确实要导入已有 Cherry Studio 会话（会与官方客户端共享会话），请设置 ${CREDENTIAL_ENV} 指向 cherry-account.json，或设置 ${IMPORT_OPT_IN_ENV}=1 允许按默认路径查找后重试。`.slice(
+                0,
+                500
+              ),
+          };
+        }
         const imported = await authorizeByImport({ signal });
         if (imported.type !== "failed") return imported;
-        const why =
-          error instanceof CloudError && error.code === "CLIENT_SIGNER_UNAVAILABLE"
-            ? "独立浏览器登录需要官方 Cherry Studio 客户端自带的登录签名：请安装官方桌面版一次，或用 CHERRY_STUDIO_APP_ASAR / CHERRY_STUDIO_CLIENT_SECRET 指定其资源。"
-            : "无法准备浏览器登录所需的客户端签名。";
-        return { type: "failed", error: `${why} ${imported.error ?? ""}`.trim().slice(0, 500) };
+        return { type: "failed", error: `${SIGNER_REQUIRED_MESSAGE} ${imported.error ?? ""}`.trim().slice(0, 500) };
       }
       try {
         const machineCode = await getMachine();
@@ -475,8 +493,13 @@ export function createCherryPlusPlugin(deps = {}) {
           now,
           signal,
         });
-        if (signal && typeof signal.addEventListener === "function") {
-          signal.addEventListener("abort", () => started.cancel?.(), { once: true });
+        let onAbort;
+        if (signal) {
+          if (signal.aborted) started.cancel?.();
+          else if (typeof signal.addEventListener === "function") {
+            onAbort = () => started.cancel?.();
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
         }
         return {
           url: started.url,
@@ -505,6 +528,10 @@ export function createCherryPlusPlugin(deps = {}) {
               };
             } catch (error) {
               return { type: "failed", error: browserLoginErrorMessage(error).slice(0, 500) };
+            } finally {
+              if (onAbort && typeof signal?.removeEventListener === "function") {
+                signal.removeEventListener("abort", onAbort);
+              }
             }
           },
         };
@@ -564,7 +591,8 @@ export function createCherryPlusPlugin(deps = {}) {
             baseURL: `${origin}/v1`,
             apiKey: initialAuth.access,
             async fetch(request, init) {
-              const raw = typeof request === "string" ? request : request instanceof URL ? request.href : request?.url;
+              const req = request instanceof Request ? request : null;
+              const raw = typeof request === "string" ? request : request instanceof URL ? request.href : req?.url;
               if (typeof raw !== "string") throw new CloudError("Cherry Cloud 只接受 HTTP 请求", { code: "REQUEST_INVALID" });
               let target;
               try {
@@ -572,25 +600,31 @@ export function createCherryPlusPlugin(deps = {}) {
               } catch {
                 throw new CloudError("Cherry Cloud 请求地址无效", { code: "REQUEST_INVALID" });
               }
+              if (target.username || target.password) {
+                throw new CloudError("Cherry Cloud 请求地址不能包含凭据", { code: "REQUEST_INVALID" });
+              }
               if (target.origin !== origin || !["/v1/chat/completions", "/v1/messages"].includes(target.pathname)) {
                 throw new CloudError("拒绝转发到 Cherry Cloud 推理接口之外的地址", { code: "ORIGIN_MISMATCH" });
               }
-              const method = (init?.method ?? "GET").toUpperCase();
+              const method = String(init?.method ?? req?.method ?? "GET").toUpperCase();
               if (method !== "POST") throw new CloudError("Cherry Cloud 推理请求必须使用 POST", { code: "REQUEST_INVALID" });
+              const headers = init?.headers !== undefined ? new Headers(init.headers) : new Headers(req?.headers);
+              const bodyInput =
+                init?.body !== undefined ? init.body : req && req.body !== null ? await req.arrayBuffer() : undefined;
               // A request can be sent with an access token that is then rotated
               // before the response arrives. Re-read the host's latest auth on
               // 401 and replay once with the same body and idempotency key.
-              const body = await requestBodyBytes(init?.body);
+              const body = await requestBodyBytes(bodyInput);
               const idempotencyKey = createIdempotencyKey();
               const send = (auth) =>
                 cloudRequest(auth, target.href, {
                   method,
                   body,
-                  headers: init?.headers,
+                  headers,
                   bearer: true,
                   idempotencyKey,
                   fetchImpl,
-                  signal: init?.signal,
+                  signal: init?.signal ?? req?.signal,
                   timeoutMs: 0,
                 });
               let auth = await currentAuth(initialAuth);
