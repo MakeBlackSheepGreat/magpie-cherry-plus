@@ -144,17 +144,18 @@ Cherry Studio 不在请求链中。
 | --- | --- |
 | `CHERRY_STUDIO_APP_ASAR` | 指定官方 Cherry Studio 的 `resources/app.asar`，用于首次浏览器登录时读取客户端登录签名。 |
 | `CHERRY_STUDIO_CLIENT_SECRET` | 直接指定本机已有的客户端登录签名（64 位十六进制），仅登录握手使用。 |
-| `CHERRY_STUDIO_CREDENTIAL_FILE` | 指定兼容导入的 `cherry-account.json` 路径；显式路径不可用时不回退其他文件。 |
+| `CHERRY_STUDIO_CREDENTIAL_FILE` | 指定兼容导入的 `cherry-account.json` 路径；客户端签名不可用时启用该路径导入，显式路径不可用时不回退其他文件。 |
+| `CHERRY_PLUS_ALLOW_IMPORT` | 未指定凭证文件时，设为 `1` / `true` / `yes` 才允许按默认路径查找并导入 `cherry-account.json`。 |
 | `CHERRY_STUDIO_USER_DATA` | 指定 Cherry Studio 的用户数据目录。 |
 | `CHERRY_PLUS_ACCOUNT_NAME` | 登录/导入时保存到 Magpie 的本地账号标签。 |
 | `options.accountLabel` | 插件选项中的本地账号标签，优先级高于环境变量。 |
 
 ## 兼容导入已有会话
 
-这是无法解析客户端登录签名时的回退路径，不是运行时依赖：
+这是无法解析客户端登录签名时的回退路径，不是运行时依赖；仅在设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 或 `CHERRY_PLUS_ALLOW_IMPORT=1` 时启用：
 
 1. 从本机 Cherry Studio 的 `cherry-account.json` 导入已有设备会话，校验密钥匹配与未过期。
-2. 用该会话刷新令牌，并把轮换结果镜像回原文件，再保存到 Magpie。
+2. 用该会话刷新令牌，核对文件未并发轮换/切换账号后立即镜像回原文件（冲突时不覆盖并在登录说明中提示），再保存到 Magpie。
 3. 发现顺序：`CHERRY_STUDIO_CREDENTIAL_FILE`（权威）→ `CHERRY_STUDIO_USER_DATA/Credentials/cherry-account.json` → 系统常见 Cherry Studio 数据目录。
 
 导入模式与 Cherry Studio 共用同一条会话，两个程序同时刷新可能互相挤下线；长期使用建议保持 Cherry Studio 关闭，或优先使用独立浏览器登录。
@@ -182,7 +183,7 @@ Cherry Studio 不在请求链中。
 | --- | --- |
 | 浏览器没有弹出 | 运行 `magpie plugin login cherry-plus --no-open`，手动打开打印的授权链接。 |
 | 授权超时或未确认 | 在浏览器中完成登录后重试，不要关闭标签页直到看到完成页。 |
-| 找不到客户端登录签名 | 安装一次官方 Cherry Studio，或设置 `CHERRY_STUDIO_APP_ASAR` / `CHERRY_STUDIO_CLIENT_SECRET`；已有 `cherry-account.json` 时会尝试兼容导入。 |
+| 找不到客户端登录签名 | 安装一次官方 Cherry Studio，或设置 `CHERRY_STUDIO_APP_ASAR` / `CHERRY_STUDIO_CLIENT_SECRET`；确需导入已有 `cherry-account.json` 时再设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 或 `CHERRY_PLUS_ALLOW_IMPORT=1`。 |
 | 提示无法连接 `:23333` | 仍在运行旧版本桥接代码；更新到 `0.2.x` 并重新登录。 |
 | 401 / 登录失效 | 插件会自动重放一次轮换窗口内的 401；若会话已撤销或过期，重新登录。 |
 | 429 / QUOTA_EXHAUSTED | 查看 Cherry Cloud 账号额度或限流提示；插件不会重放计费请求。 |

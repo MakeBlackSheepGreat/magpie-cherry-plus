@@ -155,7 +155,7 @@ Content-Type: application/json
 - 服务端在轮换后约 60 秒内对已被消费的旧 refresh token 重放同一结果（新请求 id 也接受）；之后旧 token 失效。
 - 若回应丢失、断连或收到 `409 Cherry-Error-Code: REQUEST_REPLAYED`，应在宽限窗口内重新签名并重试，以取回轮换结果。
 - 两个长期运行的进程不能各自持有同一份旧 refresh token 自行轮换：一个成功就会让另一个手里的旧 token 过期，表现为客户端被登出。
-- 插件首选的浏览器登录创建**另一把设备密钥与另一个独立会话**，不与官方客户端共享 refresh token；它在 Magpie 私有存储中单飞续期。只有兼容回退的“导入已有会话”模式才复用同一条会话并把轮换结果原子镜像回原文件，因此导入后应避免两个客户端并发刷新。
+- 插件首选的浏览器登录创建**另一把设备密钥与另一个独立会话**，不与官方客户端共享 refresh token；它在 Magpie 私有存储中单飞续期。只有显式开启的兼容导入模式才复用同一条会话并在核对文件未并发改动后原子镜像回原文件，因此导入后应避免两个客户端并发刷新。
 
 ### 2.5 鉴权错误与续期信号
 
@@ -225,7 +225,7 @@ Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `ty
 - 安装版：对 `resources/app.asar` 做只读 ASAR header 解析，读取 `package.json.main` 指向的主进程入口，在内存中匹配客户端签名常量。
 - Windows 便携版：在桌面/下载等目录发现 `Cherry-Studio-*-portable.exe`，调用系统 `tar.exe -xf <exe> resources/app.asar`（工作目录指向系统临时目录）只展开这一文件，读取后 `finally` 删除临时目录。实测约 12–13 秒；用 `cwd` 而非 `-C`，因为 Windows bsdtar 的 7z 解析器把 `-C` 当归档成员。
 - 环境覆盖：`CHERRY_STUDIO_APP_ASAR` 指定官方资源；`CHERRY_STUDIO_CLIENT_SECRET` 指定本机已有 64 位 hex。该值只在一次 authorize 闭包的内存生存期使用，不写入 auth、日志或仓库。
-- 若官方签名不可用，回退读取已有 `cherry-account.json` 并复用其设备会话（先 refresh 并把新 refresh 镜像回原文件，再保存 Magpie 记录）。该兼容路径才共享令牌；独立浏览器路径不碰该文件。
+- 若官方签名不可用，且设置了 `CHERRY_STUDIO_CREDENTIAL_FILE` 或 `CHERRY_PLUS_ALLOW_IMPORT=1`，才回退读取已有 `cherry-account.json` 并复用其设备会话。该兼容路径才共享令牌；独立浏览器路径不碰该文件。
 
 ### 4.2 模型目录、权益与额度（真实字段）
 
