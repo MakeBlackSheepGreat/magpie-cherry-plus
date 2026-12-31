@@ -33,13 +33,13 @@
 - **实时模型与权益**：按账号权益过滤模型目录，云端新增模型无需升级插件。
 - **真实额度展示**：读取账号共享额度池，在 Magpie 中显示套餐、到期日与剩余比例。
 - **可靠的令牌轮换**：每次请求读取最新 auth；访问令牌轮换导致 401 时，用新令牌重放一次。
-- **隐私优先**：凭据只保存在 Magpie 私有配置中，不写入仓库、日志或请求正文。
+- **隐私优先**：凭据只保存在 Magpie 私有配置中（兼容导入会同步回写官方 `cherry-account.json`），不写入仓库、日志或请求正文。
 
 ## 环境要求
 
 - 已安装 [Magpie](https://github.com/yetone/magpie)（插件由 Magpie 自带的 Bun 运行）。
 - 拥有 Cherry Plus 权益的 Cherry Cloud 账号。
-- **首次浏览器登录**：本机已安装官方 Cherry Studio 客户端（仅用于在登录握手时读取其内置登录签名，无需启动），或通过 `CHERRY_STUDIO_APP_ASAR` / `CHERRY_STUDIO_CLIENT_SECRET` 指定；已有 `cherry-account.json` 时可走兼容导入。
+- **首次浏览器登录**：本机已安装官方 Cherry Studio 客户端（仅用于在登录握手时读取其内置登录签名，无需启动），或通过 `CHERRY_STUDIO_APP_ASAR` / `CHERRY_STUDIO_CLIENT_SECRET` 指定；已有 `cherry-account.json` 时，用 `CHERRY_STUDIO_CREDENTIAL_FILE` 指向它（自动导入），或设置 `CHERRY_PLUS_ALLOW_IMPORT=1` 按默认路径查找，可走兼容导入。
 
 ## 安装
 
@@ -144,18 +144,21 @@ Cherry Studio 不在请求链中。
 | --- | --- |
 | `CHERRY_STUDIO_APP_ASAR` | 指定官方 Cherry Studio 的 `resources/app.asar`，用于首次浏览器登录时读取客户端登录签名。 |
 | `CHERRY_STUDIO_CLIENT_SECRET` | 直接指定本机已有的客户端登录签名（64 位十六进制），仅登录握手使用。 |
-| `CHERRY_STUDIO_CREDENTIAL_FILE` | 指定兼容导入的 `cherry-account.json` 路径；显式路径不可用时不回退其他文件。 |
+| `CHERRY_STUDIO_CREDENTIAL_FILE` | 指定兼容导入的 `cherry-account.json` 路径；客户端签名不可用时自动导入该文件，显式路径不可用时不回退其他文件。 |
+| `CHERRY_PLUS_ALLOW_IMPORT` | 未指定凭证文件时，显式允许按默认路径查找兼容导入（`1` / `true` / `yes`）。两者都未设置时，客户端签名不可用只会返回指引，不会读取 `cherry-account.json`。 |
 | `CHERRY_STUDIO_USER_DATA` | 指定 Cherry Studio 的用户数据目录。 |
+| `CHERRY_PLUS_API_ORIGIN` | 可选，指定 Cherry Cloud API origin（`https://cloud.cherryai.com.cn` 或 `https://cloud.cherryai.com`），默认国内 `.com.cn`；仅影响新浏览器登录与回退模型配置，已有/导入会话使用其保存的 `apiOrigin`。 |
 | `CHERRY_PLUS_ACCOUNT_NAME` | 登录/导入时保存到 Magpie 的本地账号标签。 |
 | `options.accountLabel` | 插件选项中的本地账号标签，优先级高于环境变量。 |
 
 ## 兼容导入已有会话
 
-这是无法解析客户端登录签名时的回退路径，不是运行时依赖：
+这是无法解析客户端登录签名时的回退路径，不是运行时依赖。显式设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 指向 `cherry-account.json` 时会自动启用；未指定文件时，必须设置 `CHERRY_PLUS_ALLOW_IMPORT=1` 才按默认路径查找并导入：
 
 1. 从本机 Cherry Studio 的 `cherry-account.json` 导入已有设备会话，校验密钥匹配与未过期。
 2. 用该会话刷新令牌，并把轮换结果镜像回原文件，再保存到 Magpie。
-3. 发现顺序：`CHERRY_STUDIO_CREDENTIAL_FILE`（权威）→ `CHERRY_STUDIO_USER_DATA/Credentials/cherry-account.json` → 系统常见 Cherry Studio 数据目录。
+3. 回写前核对文件里的 `refreshToken`（以及 `devicePublicKey`/`accountId`）是否仍等于本次会话的值（也就是没有被其他进程轮换或切换账号）；如果 Cherry Studio 或其他进程已经修改，插件不覆盖文件，并在登录说明中提示，或在 `auth.refresh` 返回值中附带 `warning`（是否展示取决于宿主支持）。
+4. 发现顺序：`CHERRY_STUDIO_CREDENTIAL_FILE`（权威）→ `CHERRY_STUDIO_USER_DATA/Credentials/cherry-account.json` → 系统常见 Cherry Studio 数据目录。
 
 导入模式与 Cherry Studio 共用同一条会话，两个程序同时刷新可能互相挤下线；长期使用建议保持 Cherry Studio 关闭，或优先使用独立浏览器登录。
 
@@ -169,7 +172,7 @@ Cherry Studio 不在请求链中。
 ## 隐私与安全
 
 - 浏览器模式创建的设备私钥、access/refresh token 只保存在 Magpie 私有的 `plugin-auth.json`；不会写入仓库或日志。
-- 不读取 Cherry Studio 的 `cherry-account.json`（除非显式走兼容导入）；不抓取浏览器 Cookie，不复用官方登录态。
+- 不读取 Cherry Studio 的 `cherry-account.json`（只有设置 `CHERRY_STUDIO_CREDENTIAL_FILE`，或设置 `CHERRY_PLUS_ALLOW_IMPORT=1` 允许按默认路径查找，且浏览器登录无法解析官方客户端签名时才会读取）；不抓取浏览器 Cookie，不复用官方登录态。
 - 登录客户端签名只在内存中用于授权握手，不硬编码在仓库中，也不保存到 auth 或日志。
 - 回环回调只监听 `127.0.0.1` 随机端口；校验 `state`、`authorization_id`、`handoff_code`，PKCE verifier 不出现在 URL 中。
 - 插件不伪造额度、不绕过权益/限流，429/QUOTA_EXHAUSTED 原样返回。
@@ -182,7 +185,7 @@ Cherry Studio 不在请求链中。
 | --- | --- |
 | 浏览器没有弹出 | 运行 `magpie plugin login cherry-plus --no-open`，手动打开打印的授权链接。 |
 | 授权超时或未确认 | 在浏览器中完成登录后重试，不要关闭标签页直到看到完成页。 |
-| 找不到客户端登录签名 | 安装一次官方 Cherry Studio，或设置 `CHERRY_STUDIO_APP_ASAR` / `CHERRY_STUDIO_CLIENT_SECRET`；已有 `cherry-account.json` 时会尝试兼容导入。 |
+| 找不到客户端登录签名 | 安装一次官方 Cherry Studio，或设置 `CHERRY_STUDIO_APP_ASAR` / `CHERRY_STUDIO_CLIENT_SECRET`；若确实要导入已有 `cherry-account.json`，设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 指向它，或设置 `CHERRY_PLUS_ALLOW_IMPORT=1` 后重试。 |
 | 提示无法连接 `:23333` | 仍在运行旧版本桥接代码；更新到 `0.2.x` 并重新登录。 |
 | 401 / 登录失效 | 插件会自动重放一次轮换窗口内的 401；若会话已撤销或过期，重新登录。 |
 | 429 / QUOTA_EXHAUSTED | 查看 Cherry Cloud 账号额度或限流提示；插件不会重放计费请求。 |
@@ -223,7 +226,7 @@ magpie plugin login cherry-plus
 
 ## 发布
 
-版本号同时写入 `package.json` 的 `version` 与 README。提交后创建并推送 `v*` tag，`.github/workflows/publish.yml` 会运行测试并通过 npm Trusted Publishing（OIDC）自动发布，不需要在仓库中保存 npm token：
+版本号同时写入 `package.json` 的 `version` 与 README。提交后创建并推送 `v*` tag，`.github/workflows/publish.yml` 会校验 tag 与 `package.json` 版本一致、运行 `npm run check`，并通过 npm Trusted Publishing（OIDC）自动发布，不需要在仓库中保存 npm token。工作流 action 固定到 commit SHA，OIDC 权限只授予 publish job：
 
 ```powershell
 git tag v0.2.3

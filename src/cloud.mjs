@@ -28,7 +28,19 @@ export const API_ORIGINS = Object.freeze([
 export const DEFAULT_API_ORIGIN = API_ORIGINS[0];
 export const CREDENTIAL_ENV = "CHERRY_STUDIO_CREDENTIAL_FILE";
 export const USER_DATA_ENV = "CHERRY_STUDIO_USER_DATA";
+export const API_ORIGIN_ENV = "CHERRY_PLUS_API_ORIGIN";
+export const IMPORT_OPT_IN_ENV = "CHERRY_PLUS_ALLOW_IMPORT";
 export const CATALOG_PATH = "/v1/models?limit=1000&catalog=full";
+
+const ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const MAX_TOKEN_EXPIRES_IN = 30 * 24 * 60 * 60;
+
+export function sanitizeErrorCode(value) {
+  if (typeof value !== "string") return undefined;
+  const code = value.trim();
+  if (!code) return undefined;
+  return ERROR_CODE_PATTERN.test(code) ? code : "UPSTREAM_ERROR";
+}
 
 export class CloudError extends Error {
   constructor(message, { code = "CLOUD_ERROR", status, signIn } = {}) {
@@ -182,11 +194,17 @@ function publicKeyFromPrivate(privateKey) {
     .toString("base64url");
 }
 
+export function explicitCredentialPath(env = process.env) {
+  const value = env?.[CREDENTIAL_ENV];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 export function credentialCandidates({ platform = process.platform, env = process.env, home = os.homedir() } = {}) {
   const candidates = [];
   // An explicit path is authoritative: a typo must fail visibly instead of
   // silently importing a different account from a discovered file.
-  if (env[CREDENTIAL_ENV]) return [path.resolve(env[CREDENTIAL_ENV])];
+  const explicit = explicitCredentialPath(env);
+  if (explicit) return [path.resolve(explicit)];
   const dirs = [];
   if (env[USER_DATA_ENV]) dirs.push(env[USER_DATA_ENV]);
   if (platform === "win32") {
@@ -233,13 +251,19 @@ export function parseCredential(raw) {
   if (
     value?.version !== 1 ||
     typeof value.devicePrivateKey !== "string" ||
+    !value.devicePrivateKey ||
     typeof value.devicePublicKey !== "string" ||
+    !value.devicePublicKey ||
     !session ||
     typeof session.refreshToken !== "string" ||
+    !session.refreshToken ||
     typeof session.sessionId !== "string" ||
+    !session.sessionId ||
     typeof session.deviceId !== "string" ||
+    !session.deviceId ||
     typeof session.accountId !== "string" ||
-    typeof session.sessionExpiresAt !== "number"
+    !session.accountId ||
+    !Number.isFinite(session.sessionExpiresAt)
   ) {
     throw new CloudError("没有可导入的 Cherry Cloud 登录会话", { code: "INVALID_CREDENTIALS" });
   }
@@ -281,18 +305,38 @@ export function readCredential(filePath) {
 }
 
 export function mirrorCredential(filePath, auth, updates) {
-  if (!filePath || !existsSync(filePath)) return false;
+  if (!filePath) return { ok: false, reason: "missing-path" };
+  if (!existsSync(filePath)) return { ok: false, reason: "missing-file" };
   const current = parseCredential(readFileSync(filePath, "utf8"));
-  if (current.session.refreshToken === updates.refresh) return true;
+  if (
+    (auth?.devicePublicKey && current.devicePublicKey !== auth.devicePublicKey) ||
+    (auth?.vendorAccountId && current.session.accountId !== auth.vendorAccountId)
+  ) {
+    return { ok: false, reason: "conflict" };
+  }
+  const currentRefresh = current.session.refreshToken;
+  const nextRefresh = updates.refresh ?? auth.refresh ?? currentRefresh;
+  const nextSessionId = updates.sessionId ?? auth.sessionId ?? current.session.sessionId;
+  const nextSessionExpiresAt =
+    updates.sessionExpiresAt ?? auth.sessionExpiresAt ?? current.session.sessionExpiresAt;
+  if (currentRefresh === nextRefresh) {
+    if (nextSessionId === current.session.sessionId && nextSessionExpiresAt === current.session.sessionExpiresAt) {
+      return { ok: true, changed: false };
+    }
+  } else if (auth.refresh && currentRefresh !== auth.refresh) {
+    // Cherry Studio (or another process) rotated the file since this login
+    // read it; never overwrite a newer session with our older rotation.
+    return { ok: false, reason: "conflict" };
+  }
   const next = {
     version: 1,
     devicePublicKey: current.devicePublicKey,
     devicePrivateKey: current.devicePrivateKey,
     session: {
       ...current.session,
-      sessionId: updates.sessionId ?? auth.sessionId ?? current.session.sessionId,
-      refreshToken: updates.refresh ?? auth.refresh ?? current.session.refreshToken,
-      sessionExpiresAt: updates.sessionExpiresAt ?? auth.sessionExpiresAt ?? current.session.sessionExpiresAt,
+      sessionId: nextSessionId,
+      refreshToken: nextRefresh,
+      sessionExpiresAt: nextSessionExpiresAt,
     },
   };
   const dir = path.dirname(filePath);
@@ -304,8 +348,23 @@ export function mirrorCredential(filePath, auth, updates) {
     } catch {
       // Windows does not expose POSIX modes; the user's profile ACL applies.
     }
+    // Re-check right before the atomic replace: another process may have
+    // rotated the file while this write was being prepared.
+    let latest;
+    try {
+      latest = parseCredential(readFileSync(filePath, "utf8"));
+    } catch {
+      return { ok: false, reason: "conflict" };
+    }
+    if (
+      latest.session.refreshToken !== currentRefresh ||
+      latest.devicePublicKey !== current.devicePublicKey ||
+      latest.session.accountId !== current.session.accountId
+    ) {
+      return { ok: false, reason: "conflict" };
+    }
     renameSync(temporary, filePath);
-    return true;
+    return { ok: true, changed: true };
   } finally {
     try {
       rmSync(temporary, { force: true });
@@ -343,6 +402,7 @@ export function validateTokenSet(payload) {
     !tokens.refresh_token ||
     !Number.isInteger(tokens.expires_in) ||
     tokens.expires_in <= 0 ||
+    tokens.expires_in > MAX_TOKEN_EXPIRES_IN ||
     typeof tokens.session_id !== "string" ||
     !tokens.session_id ||
     !Number.isFinite(Date.parse(tokens.session_expires_at))
@@ -403,7 +463,7 @@ export async function refreshProductSession(
       throw lastError;
     }
 
-    const errorCode = response.headers.get("cherry-error-code") || undefined;
+    const errorCode = sanitizeErrorCode(response.headers.get("cherry-error-code"));
     if (response.status === 409 && errorCode === "REQUEST_REPLAYED") {
       await response.body?.cancel?.().catch(() => {});
       lastError = new CloudError("Cherry Cloud 正在完成上一次令牌轮换", { code: "REQUEST_REPLAYED" });
@@ -411,7 +471,7 @@ export async function refreshProductSession(
         await sleep(350 * 2 ** (attempt - 1));
         continue;
       }
-      throw new CloudError("Cherry Cloud 令牌轮换仍在处理中，请稍后重试", { code: "REQUEST_REPLAYED", signIn: "expired" });
+      throw new CloudError("Cherry Cloud 令牌轮换仍在处理中，请稍后重试", { code: "REQUEST_REPLAYED" });
     }
     if (response.status >= 500) {
       await response.body?.cancel?.().catch(() => {});
@@ -435,7 +495,15 @@ export async function refreshProductSession(
     try {
       payload = await response.json();
     } catch {
-      throw new CloudError("Cherry Cloud 刷新回应不是有效 JSON", { code: "REFRESH_INVALID" });
+      if (signal?.aborted) throw new CloudError("登录或刷新已取消", { code: "ABORTED" });
+      // A 2xx response can still be truncated/disconnected after the server
+      // rotated the refresh token; replay within the server's grace window.
+      lastError = new CloudError("Cherry Cloud 刷新回应不是有效 JSON", { code: "REFRESH_INVALID" });
+      if (attempt < attempts) {
+        await sleep(350 * 2 ** (attempt - 1));
+        continue;
+      }
+      throw lastError;
     }
     const tokens = validateTokenSet(payload);
     return {
@@ -460,6 +528,9 @@ export async function cloudRequest(
 ) {
   const apiOrigin = normalizeApiOrigin(auth.apiOrigin);
   const url = new URL(target, `${apiOrigin}/`);
+  if (url.username || url.password) {
+    throw new CloudError("拒绝携带凭据的 Cherry Cloud 请求地址", { code: "INVALID_URL" });
+  }
   if (url.origin !== apiOrigin) {
     throw new CloudError("拒绝把请求发往 Cherry Cloud 之外的 origin", { code: "ORIGIN_MISMATCH" });
   }
@@ -476,10 +547,47 @@ export async function cloudRequest(
       lower === "authorization" ||
       lower === "proxy-authorization" ||
       lower === "x-api-key" ||
+      lower === "api-key" ||
+      lower === "x-auth-token" ||
+      lower === "x-access-token" ||
+      lower === "x-goog-api-key" ||
+      lower === "anthropic-api-key" ||
+      lower === "openai-api-key" ||
+      lower === "x-openai-api-key" ||
+      lower === "x-session-token" ||
+      lower === "x-refresh-token" ||
+      lower === "x-csrf-token" ||
+      lower === "x-amz-security-token" ||
+      lower === "true-client-ip" ||
+      lower === "cf-connecting-ip" ||
+      lower === "x-client-ip" ||
       lower === "cookie" ||
       lower === "origin" ||
       lower === "referer" ||
+      lower === "traceparent" ||
+      lower === "tracestate" ||
+      lower === "baggage" ||
+      lower === "forwarded" ||
+      lower.startsWith("x-forwarded-") ||
+      lower === "x-real-ip" ||
+      lower === "host" ||
+      lower === "content-length" ||
+      lower === "connection" ||
+      lower === "keep-alive" ||
+      lower === "proxy-connection" ||
+      lower === "transfer-encoding" ||
+      lower === "te" ||
+      lower === "trailer" ||
+      lower === "upgrade" ||
+      lower === "expect" ||
+      lower === "x-http-method-override" ||
+      lower === "x-method-override" ||
+      lower === "x-http-method" ||
+      lower === "x-original-url" ||
+      lower === "x-rewrite-url" ||
+      lower === "x-magpie" ||
       lower.startsWith("x-magpie-") ||
+      lower.startsWith("x-opencode-") ||
       lower.startsWith("cherry-") ||
       lower === "idempotency-key"
     ) {
@@ -511,7 +619,7 @@ export async function fetchAccountSnapshot(auth, options = {}) {
   const response = await cloudRequest(auth, "/api/v1/account", options);
   if (!response.ok) {
     throw new CloudError(`Cherry Cloud 账号资料请求失败（HTTP ${response.status}）`, {
-      code: response.headers.get("cherry-error-code") || "ACCOUNT_HTTP",
+      code: sanitizeErrorCode(response.headers.get("cherry-error-code")) || "ACCOUNT_HTTP",
       status: response.status,
     });
   }
@@ -529,7 +637,7 @@ export async function fetchModelCatalog(auth, options = {}) {
   });
   if (!response.ok) {
     throw new CloudError(`Cherry Cloud 模型目录请求失败（HTTP ${response.status}）`, {
-      code: response.headers.get("cherry-error-code") || "CATALOG_HTTP",
+      code: sanitizeErrorCode(response.headers.get("cherry-error-code")) || "CATALOG_HTTP",
       status: response.status,
     });
   }

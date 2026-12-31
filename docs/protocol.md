@@ -105,7 +105,7 @@ cherry-device-signature-v2
    ```
 
    回应含 `authorization_id`、`authorization_url`、`expires_at`。
-4. 客户端用系统浏览器打开 `authorization_url`。用户登录/确认后浏览器被重定向到本地回调，带 `authorization_id`、`state`、`handoff_code`，出错时带 `error`。实现必须校验 `state` 与挂起授权的 `authorization_id` 相同，并只监听回环地址。
+4. 客户端用系统浏览器打开 `authorization_url`。用户登录/确认后浏览器被重定向到本地回调，带 `authorization_id`、`state`、`handoff_code`，出错时带 `error`。实现必须校验 `state` 与挂起授权的 `authorization_id` 相同，只监听回环地址，并拒绝 `Host` 头不是 `127.0.0.1:<port>` 的请求（防 DNS rebinding）。
 5. 向 `{apiOrigin}/api/v1/desktop/authorizations/{authorization_id}/exchange` POST：
 
    ```json
@@ -155,7 +155,7 @@ Content-Type: application/json
 - 服务端在轮换后约 60 秒内对已被消费的旧 refresh token 重放同一结果（新请求 id 也接受）；之后旧 token 失效。
 - 若回应丢失、断连或收到 `409 Cherry-Error-Code: REQUEST_REPLAYED`，应在宽限窗口内重新签名并重试，以取回轮换结果。
 - 两个长期运行的进程不能各自持有同一份旧 refresh token 自行轮换：一个成功就会让另一个手里的旧 token 过期，表现为客户端被登出。
-- 插件首选的浏览器登录创建**另一把设备密钥与另一个独立会话**，不与官方客户端共享 refresh token；它在 Magpie 私有存储中单飞续期。只有兼容回退的“导入已有会话”模式才复用同一条会话并把轮换结果原子镜像回原文件，因此导入后应避免两个客户端并发刷新。
+- 插件首选的浏览器登录创建**另一把设备密钥与另一个独立会话**，不与官方客户端共享 refresh token；它在 Magpie 私有存储中单飞续期。只有兼容回退的“导入已有会话”模式（显式设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 指向凭证文件，或设置 `CHERRY_PLUS_ALLOW_IMPORT=1` 允许按默认路径发现）才复用同一条会话并把轮换结果原子镜像回原文件；镜像前会核对文件当前 `refreshToken`、`devicePublicKey` 和 `accountId` 是否仍与当前会话一致，若已被其他进程轮换或切换则不覆盖并返回 `warning`（是否展示取决于宿主是否读取该字段）。因此导入后应避免两个客户端并发刷新。
 
 ### 2.5 鉴权错误与续期信号
 
@@ -171,6 +171,8 @@ Content-Type: application/json
 | 403 | `ENTITLEMENT_INACTIVE` | 权益不可用，模型同步应失效重取 |
 
 成功模型请求后网关会清除账号的失效标记。模型不可用与登录无效不同，不要把上游模型 401 当成 Cloud 会话过期。
+
+插件对外只保留形如 `^[A-Z][A-Z0-9_]{0,63}$` 的 `Cherry-Error-Code`；空或纯空白头返回 `undefined` 以便保留默认兜底码，其他不符合格式的值统一归为 `UPSTREAM_ERROR`，且不回显响应体。
 
 ## 3. 订阅、模型目录与用量
 
@@ -215,7 +217,7 @@ Content-Type: application/json
 `src/browser-login.mjs` 复现官方登录的三段式：
 
 1. `POST {origin}/api/v1/desktop/authorizations`，JSON 含 `state`、`code_challenge`（S256）、`device_public_key`（插件新生成的 Ed25519 raw 32 字节 base64url）、`machine_code`、`platform`、`client_version`、`callback_port`。客户端 HMAC 头见 2.3。实测成功返回 `201`，含 UUID `authorization_id`、`authorization_url`（`https://accounts.cherryai.com.cn/desktop/authorize?...`）和 `expires_at`。
-2. 浏览器打开 `authorization_url` 完成登录/确认，随后重定向到 `http://127.0.0.1:<callback_port>/cloud-auth/callback?authorization_id=...&state=...&handoff_code=...`（错误时为 `error`）。插件只在回环随机端口接收一次，校验 state 与 authorization_id。
+2. 浏览器打开 `authorization_url` 完成登录/确认，随后重定向到 `http://127.0.0.1:<callback_port>/cloud-auth/callback?authorization_id=...&state=...&handoff_code=...`（错误时为 `error`）。插件只在回环随机端口接收回调；请求 `Host` 必须是 `127.0.0.1:<callback_port>`，且只有 `state` 与 `authorization_id` 都匹配的请求才会被接受，无效请求不会消耗待登录流程；一次登录的 `complete()` 只能消费一次。
 3. `POST {origin}/api/v1/desktop/authorizations/{authorization_id}/exchange`，JSON 是 `{state,handoff_code,code_verifier}`，同样用客户端 HMAC。成功回复 `{token_set, account}`；`account.device.id` 是服务端给这把新设备的 UUID。
 
 Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `type:"oauth"` 保存到自己的 `plugin-auth.json`，不含 `credentialPath`。这是与官方客户端并存的第二把设备密钥/会话。实测 `magpie plugin login cherry-plus`：Magpie 自动打开默认浏览器，浏览器已有会话自动确认，命令行随后显示登录成功；保存的新 device id 与导入会话不同，`hasCredentialPath=false`。强制到期后 `magpie quota cherry-plus` 触发 `auth.refresh`，成功轮换且有效期恢复到约 600 秒。
@@ -223,9 +225,9 @@ Magpie 宿主打开浏览器并自动执行 callback，插件把新会话以 `ty
 **客户端 HMAC secret 的处理**：需要握手但 secret 是官方发行物。插件仓库不含该值。运行时从本机官方客户端资源在内存中解析签名：
 
 - 安装版：对 `resources/app.asar` 做只读 ASAR header 解析，读取 `package.json.main` 指向的主进程入口，在内存中匹配客户端签名常量。
-- Windows 便携版：在桌面/下载等目录发现 `Cherry-Studio-*-portable.exe`，调用系统 `tar.exe -xf <exe> resources/app.asar`（工作目录指向系统临时目录）只展开这一文件，读取后 `finally` 删除临时目录。实测约 12–13 秒；用 `cwd` 而非 `-C`，因为 Windows bsdtar 的 7z 解析器把 `-C` 当归档成员。
+- Windows 便携版：在桌面/下载等目录发现 `Cherry-Studio-*-portable.exe`，调用系统 `tar.exe -xO -f <exe> resources/app.asar` 只把该成员输出到 stdout（不落盘解包、不写临时文件），在内存中解析，避免压缩包控制落盘路径。（已在 Windows `bsdtar 3.8.9` 上用合成 tar/7z 归档验证 `-xO` 二进制字节无损输出；但真实厂商 NSIS7z 便携版 `.exe` 尚待实机复测。历史展开实现实测约 12–13 秒；当时用 `cwd` 而非 `-C`，因为 Windows bsdtar 的 7z 解析器把 `-C` 当归档成员。）
 - 环境覆盖：`CHERRY_STUDIO_APP_ASAR` 指定官方资源；`CHERRY_STUDIO_CLIENT_SECRET` 指定本机已有 64 位 hex。该值只在一次 authorize 闭包的内存生存期使用，不写入 auth、日志或仓库。
-- 若官方签名不可用，回退读取已有 `cherry-account.json` 并复用其设备会话（先 refresh 并把新 refresh 镜像回原文件，再保存 Magpie 记录）。该兼容路径才共享令牌；独立浏览器路径不碰该文件。
+- 若官方签名不可用，且显式设置 `CHERRY_STUDIO_CREDENTIAL_FILE` 指向凭证文件，或设置 `CHERRY_PLUS_ALLOW_IMPORT=1` 允许按默认路径查找时，才会回退读取已有 `cherry-account.json` 并复用其设备会话（先 refresh、核对文件当前 refresh token 仍是本次刷新使用的值后，把新 refresh 镜像回原文件，再保存 Magpie 记录；冲突时不覆盖并给出 warning）。该兼容路径才共享令牌；独立浏览器路径不碰该文件。
 
 ### 4.2 模型目录、权益与额度（真实字段）
 
